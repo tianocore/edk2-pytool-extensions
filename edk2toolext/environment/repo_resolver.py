@@ -307,12 +307,14 @@ def clear_folder(abs_file_system_path: os.PathLike) -> None:
 def process_submodules_from_ci_file(
     abs_file_system_path: os.PathLike,
     ci_file: str,
+    omnicache_path: Optional[os.PathLike] = None,
 ) -> None:
     """Processes the submodules of the repo.
 
     Args:
         abs_file_system_path (os.PathLike): Directory toplevel repo cloned in.
         ci_file (str): str of path to the CI file relative to repo.
+        omnicache_path (PathLike | None): Git reference for submodules selected by the CI file.
     """
     CISettingFile = Path(abs_file_system_path, ci_file)
     if CISettingFile.is_file():
@@ -327,7 +329,7 @@ def process_submodules_from_ci_file(
 
             for submodule in submodule_list:
                 try:
-                    submodule_resolve(workspace_path, submodule)
+                    submodule_resolve(workspace_path, submodule, omnicache_path=omnicache_path)
                 except InvalidGitRepositoryError:
                     logging.error(f"Error when trying to resolve {submodule.path}")
                     logging.error(f"Invalid Git Repository at {submodule.path}")
@@ -493,7 +495,7 @@ def checkout(
                     raise Exception(f"Dependency {dep['Path']} is not in sync with requested commit.  Fail.")
 
             if ci_file:
-                process_submodules_from_ci_file(abs_file_system_path, ci_file)
+                process_submodules_from_ci_file(abs_file_system_path, ci_file, omnicache_path=reference)
             return
 
         elif "Branch" in dep:
@@ -531,7 +533,7 @@ def checkout(
                     raise Exception(error)
 
             if ci_file:
-                process_submodules_from_ci_file(abs_file_system_path, ci_file)
+                process_submodules_from_ci_file(abs_file_system_path, ci_file, omnicache_path=reference)
             return
 
         else:
@@ -608,6 +610,8 @@ def submodule_resolve(
         if submodule.recursive and not submodule.configuration_file:
             params.append("--recursive")
         if omnicache_path:
+            # Git runs in a different working directory for each nested repository.
+            omnicache_path = os.path.abspath(omnicache_path)
             params.append("--reference")
             params.append(omnicache_path)
         params.append(submodule.path)
@@ -615,7 +619,9 @@ def submodule_resolve(
         repo.git.submodule(*params)
 
         if submodule.configuration_file:
-            process_submodules_from_ci_file(Path(abs_file_system_path, submodule.path), submodule.configuration_file)
+            process_submodules_from_ci_file(
+                Path(abs_file_system_path, submodule.path), submodule.configuration_file, omnicache_path=omnicache_path
+            )
 
     with Repo(Path(abs_file_system_path, submodule.path)) as _:
         logger.debug(f"{submodule.path} is valid and resolved.")
