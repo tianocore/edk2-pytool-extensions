@@ -904,6 +904,20 @@ class TestParseGuidsInDirectory(unittest.TestCase):
         parse_guids_in_directory(self.test_dir, self.guid_dict)
         self.assertEqual(len(self.guid_dict), 0)
 
+    def test_skip_file_that_is_not_utf8(self) -> None:
+        """Test that a file that is not UTF-8 is skipped and the rest of the tree is still parsed."""
+        with tempfile.TemporaryDirectory() as test_dir:
+            with open(os.path.join(test_dir, "windows_driver.inf"), "w", encoding="utf-16") as inf_file:
+                inf_file.write('[Version]\nSignature = "$Windows NT$"\n')
+            with open(os.path.join(test_dir, "test.inf"), "w", encoding="utf-8") as inf_file:
+                inf_file.write(DEBUG_LIB_NULL_INF_CONTENTS)
+
+            with self.assertLogs(level="WARNING") as log:
+                parse_guids_in_directory(test_dir, self.guid_dict)
+
+        self.assertTrue(any("windows_driver.inf" in line for line in log.output))
+        self.assertEqual(self.guid_dict, {DEBUG_LIB_NULL_FILE_GUID: DEBUG_LIB_NULL_BASE_NAME})
+
     def test__format_guid(self) -> None:
         """Test formatting a GUID."""
         guid_groups = ("skip", "12345678", "1234", "1234", "12", "34", "123456789ABC")
