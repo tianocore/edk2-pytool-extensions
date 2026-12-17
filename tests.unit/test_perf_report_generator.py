@@ -8,6 +8,7 @@
 """Unit test for the performance report generator module."""
 
 import io
+import logging
 import os
 import shutil
 import tempfile
@@ -19,6 +20,7 @@ from unittest.mock import mock_open, patch
 from edk2toolext.perf.perf_report_generator import (
     _format_guid,
     add_guid,
+    main,
     parse_fpdt_records,
     parse_guids_in_directory,
     write_html_report,
@@ -5213,3 +5215,53 @@ class TestWriteHtmlReport(unittest.TestCase):
         self.assertIn("ExitBootServices", content)
         self.assertIn("Parsing completed successfully.", content)
         self.assertIn("Some records were skipped due to missing data.", content)
+
+
+class TestMain(unittest.TestCase):
+    """Test the main() entry point."""
+
+    def test_main_writes_debug_log(self) -> None:
+        """Test that main() writes a debug log when called directly, as the console script entry point does."""
+        xml_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata", "fpdt_complex_data.xml")
+        root_logger = logging.getLogger("")
+        original_handlers = list(root_logger.handlers)
+        original_level = root_logger.level
+
+        with tempfile.TemporaryDirectory() as test_dir:
+            with open(os.path.join(test_dir, "test.inf"), "w") as inf_file:
+                inf_file.write(DEBUG_LIB_NULL_INF_CONTENTS)
+            log_path = os.path.join(test_dir, "debug.log")
+            html_path = os.path.join(test_dir, "report.html")
+            argv = ["perf_report_generator", "-i", xml_file_path, "-r", html_path, "-s", test_dir, "-l", log_path, "-d"]
+            try:
+                with patch("sys.argv", argv):
+                    main()
+            finally:
+                for handler in list(root_logger.handlers):
+                    if handler not in original_handlers:
+                        handler.close()
+                        root_logger.removeHandler(handler)
+                root_logger.setLevel(original_level)
+
+            with open(log_path, "r") as log_file:
+                log_content = log_file.read()
+            self.assertIn(f"DEBUG - Added GUID: '{DEBUG_LIB_NULL_BASE_NAME}'", log_content)
+            self.assertGreater(os.path.getsize(html_path), 0)
+
+    def test_main_adds_console_handler_once(self) -> None:
+        """Test that calling main() more than once adds only one console handler to the root logger."""
+        root_logger = logging.getLogger("")
+        original_handlers = list(root_logger.handlers)
+        original_level = root_logger.level
+        argv = ["perf_report_generator", "-i", "missing.xml"]
+        try:
+            with patch("sys.argv", argv):
+                main()
+                main()
+            consoles = [h for h in root_logger.handlers if getattr(h, "_perf_console", False)]
+            self.assertEqual(len(consoles), 1)
+        finally:
+            for handler in list(root_logger.handlers):
+                if handler not in original_handlers:
+                    root_logger.removeHandler(handler)
+            root_logger.setLevel(original_level)

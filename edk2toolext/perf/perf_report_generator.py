@@ -279,6 +279,17 @@ def _format_guid(groups: tuple) -> str:
 
 def main() -> int:
     """Main function to parse command-line arguments and generate performance reports."""
+    # The console script entry point calls main() directly, so logging is set up here rather than under __main__.
+    logger = logging.getLogger("")
+    logger.setLevel(logging.DEBUG)
+    formatter = logging.Formatter("%(levelname)s - %(message)s")
+    console = logging.StreamHandler()
+    console.setLevel(logging.CRITICAL)
+    console.setFormatter(formatter)
+    if not any(getattr(h, "_perf_console", False) for h in logger.handlers):
+        console._perf_console = True
+        logger.addHandler(console)
+
     guids = {}
     options = parse_arguments()
 
@@ -1316,15 +1327,6 @@ def write_html_report(
 
 
 if __name__ == "__main__":
-    # setup main console as logger
-    logger = logging.getLogger("")
-    logger.setLevel(logging.DEBUG)
-    formatter = logging.Formatter("%(levelname)s - %(message)s")
-    console = logging.StreamHandler()
-    console.setLevel(logging.CRITICAL)
-    console.setFormatter(formatter)
-    logger.addHandler(console)
-
     # call main worker function
     retcode = main()
 
