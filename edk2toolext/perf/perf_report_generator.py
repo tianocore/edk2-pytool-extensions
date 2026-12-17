@@ -117,6 +117,8 @@ FDF_GUID_REGEX = (
     r"[0-9a-fA-F]{12,12})\s*\{+\s*"
 )
 FDF_FILE_REGEX = r"\s*SECTION\s*UI\s*\=\s*\"([\w\s]+)\"\s*"
+# Start of any FILE statement, whatever its type or name. Used to find FILE block boundaries.
+FDF_FILE_STATEMENT_REGEX = r"\s*FILE\s+\w+\s*\="
 
 
 def add_guid(guid: str, name: str, guid_dict: dict) -> None:
@@ -189,9 +191,9 @@ def _parse_file(
             if match:
                 guid_key = _format_guid(match.groups())
                 add_guid(guid_key, match.group(1), guid_dict)
-    elif is_inf or is_fdf:
-        file_pattern = re.compile(INF_FILE_REGEX if is_inf else FDF_FILE_REGEX)
-        guid_pattern = re.compile(INF_GUID_REGEX if is_inf else FDF_GUID_REGEX)
+    elif is_inf:
+        file_pattern = re.compile(INF_FILE_REGEX)
+        guid_pattern = re.compile(INF_GUID_REGEX)
         guid_value: str | None = None
         guid_key: str | None = None
         for line in lines:
@@ -202,6 +204,60 @@ def _parse_file(
             if guid_value and guid_key:
                 add_guid(guid_key, guid_value, guid_dict)
                 guid_value, guid_key = None, None
+    elif is_fdf:
+        _parse_fdf_lines(lines, guid_dict, file_path)
+
+
+def _parse_fdf_lines(lines: list[str], guid_dict: dict[str, str], file_path: str = "") -> None:
+    """Add the GUID and SECTION UI name of each FILE block in an FDF file to the GUID dictionary.
+
+    A SECTION UI name belongs to the FILE block that contains it, so the brace depth of each FILE block is
+    tracked, and the GUID and name are reset when a FILE statement starts and when its block closes. A
+    SECTION UI line outside any FILE block is not valid FDF and is ignored. A block with more closing braces
+    than opening braces is skipped with a warning.
+
+    Args:
+        lines (list[str]): The lines of the FDF file.
+        guid_dict (dict[str, str]): Dictionary to store parsed GUIDs.
+        file_path (str): Path of the FDF file, used in warnings.
+    """
+    statement_pattern = re.compile(FDF_FILE_STATEMENT_REGEX)
+    guid_pattern = re.compile(FDF_GUID_REGEX)
+    name_pattern = re.compile(FDF_FILE_REGEX)
+    guid_key: str | None = None
+    guid_value: str | None = None
+    in_file_block = False
+    block_opened = False
+    depth = 0
+
+    for line_number, line in enumerate(lines, start=1):
+        code = line.split("#", 1)[0]
+
+        # A FILE statement whose brace has not been seen yet is replaced by the next FILE statement.
+        if statement_pattern.match(code) and not (in_file_block and block_opened):
+            in_file_block, block_opened, depth = True, False, 0
+            guid_match = guid_pattern.match(code)
+            guid_key = guid_match.group(1).upper() if guid_match else None
+            guid_value = None
+
+        if name_match := name_pattern.match(code):
+            guid_value = name_match.group(1)
+
+        if in_file_block:
+            opens = code.count("{")
+            depth += opens - code.count("}")
+            block_opened = block_opened or opens > 0
+            if depth < 0:
+                logging.warning(
+                    f"{file_path}:{line_number}: FILE block has more closing than opening braces, skipping it"
+                )
+                guid_key, guid_value = None, None
+                in_file_block = False
+            elif block_opened and depth == 0:
+                if guid_key and guid_value:
+                    add_guid(guid_key, guid_value, guid_dict)
+                guid_key, guid_value = None, None
+                in_file_block = False
 
 
 def _format_guid(groups: tuple) -> str:
