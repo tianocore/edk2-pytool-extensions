@@ -322,6 +322,30 @@ FILE DRIVER = {FDF_GRAPHICS_DRIVER.guid} {{
 }}
 """
 
+# FDF content with FILE types other than DRIVER, including a FILE statement whose brace is on the next line.
+FDF_DXE_CORE = FdfTestModule("3B8C1A2D-7E4F-4C5A-9B6D-0E1F2A3B4C5D", "DxeCore")
+FDF_PEIM = FdfTestModule("5C9E1C2A-6E6F-4B8F-9E1D-2A3B4C5D6E7F", "PlatformPei")
+FDF_APPLICATION = FdfTestModule("7C04A583-9E3E-4F1C-AD65-E05268D0B4D1", "Shell")
+
+FDF_FILE_TYPES_CONTENT = f"""[FV.FVMAIN]
+FILE DXE_CORE = {FDF_DXE_CORE.guid} {{
+    SECTION PE32 = DxeCore.efi
+    SECTION UI = "{FDF_DXE_CORE.name}"
+}}
+
+FILE PEIM = {FDF_PEIM.guid}
+{{
+    SECTION PEI_DEPEX_EXP = {{gEfiPeiMemoryDiscoveredPpiGuid}}
+    SECTION PE32 = PlatformPei.efi
+    SECTION UI = "{FDF_PEIM.name}"
+}}
+
+FILE APPLICATION = {FDF_APPLICATION.guid} {{
+    SECTION PE32 = Shell.efi
+    SECTION UI = "{FDF_APPLICATION.name}"
+}}
+"""
+
 
 # Simple INF file content
 DEBUG_LIB_NULL_BASE_NAME = "BaseDebugLibNull"
@@ -957,6 +981,17 @@ class TestParseGuidsInDirectory(unittest.TestCase):
             parse_guids_in_directory(self.test_dir, self.guid_dict)
         self.assertTrue(any("test.fdf:4: FILE block has more closing than opening braces" in m for m in log.output))
         self.assertEqual(self.guid_dict, {FDF_GRAPHICS_DRIVER.guid: FDF_GRAPHICS_DRIVER.name})
+
+    @patch("os.walk")
+    @patch("builtins.open", new_callable=mock_open, read_data=FDF_FILE_TYPES_CONTENT)
+    def test_parse_fdf_file_all_file_types(self, _: callable, mock_walk: callable) -> None:
+        """Test that FILE blocks of any type are named, including one whose brace is on the next line."""
+        mock_walk.return_value = [(self.test_dir, [], ["test.fdf"])]
+        parse_guids_in_directory(self.test_dir, self.guid_dict)
+        self.assertEqual(
+            self.guid_dict,
+            {module.guid: module.name for module in (FDF_DXE_CORE, FDF_PEIM, FDF_APPLICATION)},
+        )
 
     @patch("os.walk")
     def test_no_files_found(self, mock_walk: callable) -> None:
