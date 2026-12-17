@@ -266,16 +266,61 @@ READ_ENABLED_CAP   = TRUE
 READ_STATUS        = TRUE
 READ_LOCK_CAP      = TRUE
 """
-    f"""SECTION UI = \"{FDF_TEST_MODULE.name}\"
-FILE DRIVER = {FDF_TEST_MODULE.guid} {{ }}
+    f"""FILE DRIVER = {FDF_TEST_MODULE.guid} {{
+  SECTION UI = \"{FDF_TEST_MODULE.name}\"
+}}
 
 !if FEATURE_ENABLED
   # Comment
-  SECTION UI = \"{FDF_TEST_MODULE2.name}\"
-  FILE DRIVER = {FDF_TEST_MODULE2.guid} {{ }}
+  FILE DRIVER = {FDF_TEST_MODULE2.guid} {{
+    SECTION UI = \"{FDF_TEST_MODULE2.name}\"
+  }}
 !endif
 """
 )
+
+# FDF content in the usual layout, where each SECTION UI is inside its FILE block. The first block has no
+# GUID, the third block has no SECTION UI, and a stray SECTION UI line sits outside any block before the
+# third block, so none of them may lend a name to another block.
+FDF_NETWORK_DRIVER = FdfTestModule("6A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D", "Network Driver")
+FDF_GRAPHICS_DRIVER = FdfTestModule("1F2E3D4C-5B6A-4978-8695-A4B3C2D1E0F9", "GraphicsDriver")
+FDF_UNNAMED_DRIVER_GUID = "0B6E1E7D-3C64-4A8E-9D0A-5C1F2B7E8A11"
+
+FDF_FILE_BLOCKS_CONTENT = f"""[FV.DXEFV]
+FILE APPLICATION = PCD(gEfiMdeModulePkgTokenSpaceGuid.PcdShellFile) {{
+    SECTION PE32 = Shell.efi
+    SECTION UI = "EdkShell"
+}}
+
+FILE DRIVER = {FDF_NETWORK_DRIVER.guid} {{
+    SECTION PE32 = NetworkDriver.efi
+    SECTION UI = "{FDF_NETWORK_DRIVER.name}"
+}}
+
+SECTION UI = "StrayName"
+
+FILE DRIVER = {FDF_UNNAMED_DRIVER_GUID} {{
+    SECTION PE32 = Unnamed.efi
+}}
+
+FILE DRIVER = {FDF_GRAPHICS_DRIVER.guid} {{  # Comment with a {{ brace
+    SECTION PE32 = GraphicsDriver.efi
+    SECTION DXE_DEPEX_EXP = {{gEfiPciIoProtocolGuid}}
+    SECTION UI = "{FDF_GRAPHICS_DRIVER.name}"
+}}
+"""
+
+# FDF content where the first FILE block closes with one brace too many. The block cannot be trusted, so it is
+# skipped, and the block after it is still named.
+FDF_UNBALANCED_BRACES_CONTENT = f"""[FV.DXEFV]
+FILE DRIVER = {FDF_NETWORK_DRIVER.guid} {{
+    SECTION UI = "{FDF_NETWORK_DRIVER.name}"
+}} }}
+
+FILE DRIVER = {FDF_GRAPHICS_DRIVER.guid} {{
+    SECTION UI = "{FDF_GRAPHICS_DRIVER.name}"
+}}
+"""
 
 
 # Simple INF file content
@@ -888,6 +933,30 @@ class TestParseGuidsInDirectory(unittest.TestCase):
                 self.guid_dict[guid],
                 (FDF_TEST_MODULE.name if guid == FDF_TEST_MODULE.guid else FDF_TEST_MODULE2.name),
             )
+
+    @patch("os.walk")
+    @patch("builtins.open", new_callable=mock_open, read_data=FDF_FILE_BLOCKS_CONTENT)
+    def test_parse_fdf_file_ui_name_stays_in_its_block(self, _: callable, mock_walk: callable) -> None:
+        """Test that each SECTION UI name is paired only with the GUID of its own FILE block."""
+        mock_walk.return_value = [(self.test_dir, [], ["test.fdf"])]
+        parse_guids_in_directory(self.test_dir, self.guid_dict)
+        self.assertEqual(
+            self.guid_dict,
+            {
+                FDF_NETWORK_DRIVER.guid: FDF_NETWORK_DRIVER.name,
+                FDF_GRAPHICS_DRIVER.guid: FDF_GRAPHICS_DRIVER.name,
+            },
+        )
+
+    @patch("os.walk")
+    @patch("builtins.open", new_callable=mock_open, read_data=FDF_UNBALANCED_BRACES_CONTENT)
+    def test_parse_fdf_file_skips_block_with_extra_closing_brace(self, _: callable, mock_walk: callable) -> None:
+        """Test that a FILE block with more closing than opening braces is skipped and the next block is named."""
+        mock_walk.return_value = [(self.test_dir, [], ["test.fdf"])]
+        with self.assertLogs(level="WARNING") as log:
+            parse_guids_in_directory(self.test_dir, self.guid_dict)
+        self.assertTrue(any("test.fdf:4: FILE block has more closing than opening braces" in m for m in log.output))
+        self.assertEqual(self.guid_dict, {FDF_GRAPHICS_DRIVER.guid: FDF_GRAPHICS_DRIVER.name})
 
     @patch("os.walk")
     def test_no_files_found(self, mock_walk: callable) -> None:
