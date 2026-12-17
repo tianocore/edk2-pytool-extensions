@@ -173,28 +173,35 @@ def _parse_file(
         is_fdf (bool): Whether the file is an FDF file.
     """
     logging.debug(f"Parsing file {file_path}:")
-    with open(file_path, "r", encoding="utf-8") as file:
-        for regex in regexes:
-            if is_dec:
-                pattern = re.compile(regex)
-                for line in file:
-                    match = pattern.match(line)
-                    if match:
-                        guid_key = _format_guid(match.groups())
-                        add_guid(guid_key, match.group(1), guid_dict)
-            elif is_inf or is_fdf:
-                file_pattern = re.compile(INF_FILE_REGEX if is_inf else FDF_FILE_REGEX)
-                guid_pattern = re.compile(INF_GUID_REGEX if is_inf else FDF_GUID_REGEX)
-                guid_value: str | None = None
-                guid_key: str | None = None
-                for line in file:
-                    if file_match := file_pattern.match(line):
-                        guid_value = file_match.group(1)
-                    elif guid_match := guid_pattern.match(line):
-                        guid_key = guid_match.group(1).upper()
-                    if guid_value and guid_key:
-                        add_guid(guid_key, guid_value, guid_dict)
-                        guid_value, guid_key = None, None
+    try:
+        with open(file_path, "r", encoding="utf-8") as file:
+            lines = file.readlines()
+    except UnicodeDecodeError:
+        # edk2 CI (CharEncodingCheck) requires INF and DEC files to be UTF-8, so skip a file that is not,
+        # such as a UTF-16 Windows driver INF, instead of aborting the scan.
+        logging.warning(f"Skipping {file_path}: not a UTF-8 text file")
+        return
+
+    if is_dec:
+        pattern = re.compile(regexes[0])
+        for line in lines:
+            match = pattern.match(line)
+            if match:
+                guid_key = _format_guid(match.groups())
+                add_guid(guid_key, match.group(1), guid_dict)
+    elif is_inf or is_fdf:
+        file_pattern = re.compile(INF_FILE_REGEX if is_inf else FDF_FILE_REGEX)
+        guid_pattern = re.compile(INF_GUID_REGEX if is_inf else FDF_GUID_REGEX)
+        guid_value: str | None = None
+        guid_key: str | None = None
+        for line in lines:
+            if file_match := file_pattern.match(line):
+                guid_value = file_match.group(1)
+            elif guid_match := guid_pattern.match(line):
+                guid_key = guid_match.group(1).upper()
+            if guid_value and guid_key:
+                add_guid(guid_key, guid_value, guid_dict)
+                guid_value, guid_key = None, None
 
 
 def _format_guid(groups: tuple) -> str:
