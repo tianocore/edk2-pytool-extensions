@@ -113,8 +113,8 @@ INF_GUID_REGEX = (
 
 # FDF files
 FDF_GUID_REGEX = (
-    r"\s*FILE\s*DRIVER\s*\=\s*([0-9a-fA-F]{8,8}-[0-9a-fA-F]{4,4}-[0-9a-fA-F]{4,4}-[0-9a-fA-F]{4,4}-"
-    r"[0-9a-fA-F]{12,12})\s*\{+\s*"
+    r"\s*FILE\s+\w+\s*\=\s*([0-9a-fA-F]{8,8}-[0-9a-fA-F]{4,4}-[0-9a-fA-F]{4,4}-[0-9a-fA-F]{4,4}-"
+    r"[0-9a-fA-F]{12,12})\b"
 )
 FDF_FILE_REGEX = r"\s*SECTION\s*UI\s*\=\s*\"([\w\s]+)\"\s*"
 # Start of any FILE statement, whatever its type or name. Used to find FILE block boundaries.
