@@ -273,7 +273,7 @@ def _format_guid(groups: tuple) -> str:
     return (
         f"{groups[1].upper().zfill(8)}-{groups[2].upper().zfill(4)}-{groups[3].upper().zfill(4)}-"
         f"{groups[4].upper().zfill(2)}{groups[5].upper().zfill(2)}-"
-        f"{''.join(groups[6:]).upper().zfill(12)}"
+        f"{''.join(byte.upper().zfill(2) for byte in groups[6:])}"
     )
 
 

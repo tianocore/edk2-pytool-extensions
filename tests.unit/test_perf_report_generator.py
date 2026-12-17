@@ -35,6 +35,17 @@ DEC_GUIDS = {
     "40B2D964-FE11-40DC-8283-2EFBDA295356": "gFmpDevicePkgTokenSpaceGuid",
 }
 
+# DEC GUIDs whose last six bytes include values written with a single hex digit
+DEC_SINGLE_DIGIT_BYTES_GUIDS = {
+    "BF4B9D10-13EC-43DD-8880-E90B718F27DE": "gEmbeddedDeviceGuid",
+    "9E58292B-7C68-497D-A0CE-6500FD9F1B95": "gEdkiiWorkingBlockSignatureGuid",
+}
+
+DEC_SINGLE_DIGIT_BYTES_CONTENTS = """[Guids]
+  gEmbeddedDeviceGuid = { 0xbf4b9d10, 0x13ec, 0x43dd, { 0x88, 0x80, 0xe9, 0xb, 0x71, 0x8f, 0x27, 0xde } }
+  gEdkiiWorkingBlockSignatureGuid = { 0x9e58292b, 0x7c68, 0x497d, { 0xa0, 0xce, 0x65, 0x0, 0xfd, 0x9f, 0x1b, 0x95 } }
+"""
+
 FMP_DEVICE_PKG_DEC_CONTENTS = """## @file
 # Firmware Management Protocol Device Package
 #
@@ -1053,6 +1064,14 @@ class TestParseGuidsInDirectory(unittest.TestCase):
         formatted_guid = _format_guid(guid_groups)
         expected_guid = "12345678-1234-1234-1234-123456789ABC"
         self.assertEqual(formatted_guid, expected_guid)
+
+    @patch("os.walk")
+    @patch("builtins.open", new_callable=mock_open, read_data=DEC_SINGLE_DIGIT_BYTES_CONTENTS)
+    def test_parse_dec_file_single_digit_bytes(self, _: callable, mock_walk: callable) -> None:
+        """Test that DEC GUID bytes written with one hex digit are padded one byte at a time."""
+        mock_walk.return_value = [(self.test_dir, [], ["test.dec"])]
+        parse_guids_in_directory(self.test_dir, self.guid_dict)
+        self.assertEqual(self.guid_dict, DEC_SINGLE_DIGIT_BYTES_GUIDS)
 
 
 class TestParseSourceTree(unittest.TestCase):
