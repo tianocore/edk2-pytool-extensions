@@ -346,6 +346,18 @@ FILE APPLICATION = {FDF_APPLICATION.guid} {{
 }}
 """
 
+# FDF content with a SECTION UI name that contains punctuation, and a FILE block written on one line.
+FDF_PUNCTUATED_NAME = FdfTestModule("2D4F6A8C-1B3E-4D5F-8A9B-0C1D2E3F4A5B", "Test-Section.v2")
+FDF_ONE_LINE_BLOCK = FdfTestModule("8E7D6C5B-4A39-4281-9F0E-1D2C3B4A5968", "OneLineDriver")
+
+FDF_UI_NAME_FORMS_CONTENT = f"""[FV.DXEFV]
+FILE DRIVER = {FDF_PUNCTUATED_NAME.guid} {{
+    SECTION UI = "{FDF_PUNCTUATED_NAME.name}"
+}}
+
+FILE DRIVER = {FDF_ONE_LINE_BLOCK.guid} {{ SECTION UI = "{FDF_ONE_LINE_BLOCK.name}" }}
+"""
+
 
 # Simple INF file content
 DEBUG_LIB_NULL_BASE_NAME = "BaseDebugLibNull"
@@ -991,6 +1003,17 @@ class TestParseGuidsInDirectory(unittest.TestCase):
         self.assertEqual(
             self.guid_dict,
             {module.guid: module.name for module in (FDF_DXE_CORE, FDF_PEIM, FDF_APPLICATION)},
+        )
+
+    @patch("os.walk")
+    @patch("builtins.open", new_callable=mock_open, read_data=FDF_UI_NAME_FORMS_CONTENT)
+    def test_parse_fdf_file_ui_name_forms(self, _: callable, mock_walk: callable) -> None:
+        """Test that a SECTION UI name may contain punctuation and may share a line with its FILE statement."""
+        mock_walk.return_value = [(self.test_dir, [], ["test.fdf"])]
+        parse_guids_in_directory(self.test_dir, self.guid_dict)
+        self.assertEqual(
+            self.guid_dict,
+            {module.guid: module.name for module in (FDF_PUNCTUATED_NAME, FDF_ONE_LINE_BLOCK)},
         )
 
     @patch("os.walk")
