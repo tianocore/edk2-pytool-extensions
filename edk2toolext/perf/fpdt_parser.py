@@ -1523,8 +1523,8 @@ class ParserApp:
             p = re.compile(r"FBPT_([\w ]*)_([\d\.]*)\.bin")
             m = p.match(os.path.split(self.options.input_fbpt_bin)[1])
             if m is not None:
-                uefi_version = m.group(1)
-                model = m.group(2)
+                model = m.group(1)
+                uefi_version = m.group(2)
             else:
                 logging.critical("The binary file name doesn't contain model name and UEFI version")
                 logging.critical("Tool expects binary name in format FBPT_<ModelName>_<UefiVer>.bin")
