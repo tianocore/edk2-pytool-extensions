@@ -116,7 +116,7 @@ FDF_GUID_REGEX = (
     r"\s*FILE\s+\w+\s*\=\s*([0-9a-fA-F]{8,8}-[0-9a-fA-F]{4,4}-[0-9a-fA-F]{4,4}-[0-9a-fA-F]{4,4}-"
     r"[0-9a-fA-F]{12,12})\b"
 )
-FDF_FILE_REGEX = r"\s*SECTION\s*UI\s*\=\s*\"([\w\s]+)\"\s*"
+FDF_FILE_REGEX = r'\s*SECTION\s+UI\s*=\s*"([^"]+)"'
 # Start of any FILE statement, whatever its type or name. Used to find FILE block boundaries.
 FDF_FILE_STATEMENT_REGEX = r"\s*FILE\s+\w+\s*\="
 
@@ -240,7 +240,8 @@ def _parse_fdf_lines(lines: list[str], guid_dict: dict[str, str], file_path: str
             guid_key = guid_match.group(1).upper() if guid_match else None
             guid_value = None
 
-        if name_match := name_pattern.match(code):
+        # search, not match: a one-line block such as FILE DRIVER = <guid> { SECTION UI = "A" } is valid FDF.
+        if name_match := name_pattern.search(code):
             guid_value = name_match.group(1)
 
         if in_file_block:
