@@ -16,6 +16,7 @@ while allowing the invocable itself to remain platform agnostic.
 """
 
 import argparse
+import json
 import logging
 import os
 import timeit
@@ -31,6 +32,7 @@ from edk2toollib.uefi.edk2.parsers.inf_parser import InfParser
 from edk2toollib.utility_functions import RunCmd
 
 from edk2toolext import edk2_logging
+from edk2toolext import host_test_selection as hts
 from edk2toolext.environment import shell_environment
 from edk2toolext.invocables.edk2_multipkg_aware_invocable import (
     Edk2MultiPkgAwareInvocable,
@@ -102,6 +104,24 @@ class PrEvalSettingsManager(MultiPkgAwareSettingsInterface):
         """
         return None
 
+    def GetHostTestDscs(self, packageName: str) -> Optional[list]:
+        """Provide the host-based unit test DSC files of a package, for host test selection.
+
+        Only used with `--host-test-selection`.
+
+        !!! tip
+            Optional override in a subclass
+
+        Arguments:
+            packageName (str): package to be tested
+
+        Returns:
+            (list): workspace / packages path relative paths of the package's host-based unit test DSC files,
+                an empty list if it has none, or None to use the `DscPath` of `HostUnitTestCompilerPlugin` in
+                the package's `<Package>.ci.yaml` (default)
+        """
+        return None
+
 
 class Edk2PrEval(Edk2MultiPkgAwareInvocable):
     """Invocable to determine what packages should be tested.
@@ -140,6 +160,17 @@ class Edk2PrEval(Edk2MultiPkgAwareInvocable):
             " packages to be tested.  Valid Tokens: {pkgcount}"
             " Example --output-count-format-string PackageCount={pkgcount}",
         )
+        parserObj.add_argument(
+            "--host-test-selection",
+            dest="host_test_selection",
+            type=str,
+            default=None,
+            metavar="JSON_FILE",
+            help="Opt-in. For each package that needs to be built, also select the host-based unit tests"
+            " the changed files can affect and write the selection to this JSON file. A package is FULL"
+            " (build and run every host test, as without this option) whenever the selection cannot be"
+            " proven complete.",
+        )
         super().AddCommandLineOptions(parserObj)
 
     def RetrieveCommandLineOptions(self, args: argparse.Namespace) -> None:
@@ -147,6 +178,7 @@ class Edk2PrEval(Edk2MultiPkgAwareInvocable):
         self.pr_target = args.pr_target
         self.output_csv_format_string = args.output_csv_format_string
         self.output_count_format_string = args.output_count_format_string
+        self.host_test_selection = args.host_test_selection
         super().RetrieveCommandLineOptions(args)
 
     def GetVerifyCheckRequired(self) -> bool:
@@ -203,6 +235,12 @@ class Edk2PrEval(Edk2MultiPkgAwareInvocable):
         if self.output_count_format_string is not None:
             pkgcount = len(actualPackagesDict.keys())
             print(self.output_count_format_string.format(pkgcount=pkgcount))
+
+        if self.host_test_selection is not None:
+            selection = self.get_host_test_selection(list(actualPackagesDict.keys()))
+            self._report_host_test_selection(selection)
+            with open(self.host_test_selection, "w", encoding="utf-8") as f:
+                json.dump(selection, f, indent=2)
 
         edk2_logging.perf_measurement("Complete PR Eval", timeit.default_timer() - full_start_time)
 
@@ -385,6 +423,122 @@ class Edk2PrEval(Edk2MultiPkgAwareInvocable):
         # All done now return result
 
         return packages_to_build
+
+    def get_host_test_selection(self, packages: list) -> dict:
+        """Select the host-based unit tests each package needs for the changes in this PR.
+
+        Args:
+            packages: packages that need to be built
+
+        Returns:
+            (dict): the selection, as written to the `--host-test-selection` file. For each package,
+                `decision` is FULL (build and run every host test) or SELECTED (only the `tests` listed,
+                each a host DSC and a test INF).
+        """
+        selection = {"version": 1, "pr_target": self.pr_target, "packages": {}}
+        (rc, changes) = self._get_changed_files_with_status(self.pr_target)
+        if rc != 0:
+            reason = f"git diff failed with {rc}"
+            for package in packages:
+                selection["packages"][package] = {"decision": hts.FULL, "full_reasons": [reason]}
+            return selection
+
+        selection["changed_files"] = [{"path": c.path, "status": c.status} for c in changes]
+        git_root = self._get_git_root()
+        changed = [hts.ChangedFile(os.path.join(git_root, c.path), c.status) for c in changes]
+        build_vars = shell_environment.GetBuildVars()
+        defines = {**build_vars.GetAllNonBuildKeyValues(), **build_vars.GetAllBuildKeyValues("NOOPT")}
+        builder = hts.HostTestIndexBuilder(self.edk2_path_obj, defines)
+
+        for package in packages:
+            dscs, reason = self._get_host_test_dscs(package)
+            if not dscs:
+                selection["packages"][package] = {"decision": hts.FULL, "full_reasons": [reason]}
+                continue
+            try:
+                index = builder.build(dscs)
+                selector = hts.HostTestSelector(index, self.edk2_path_obj)
+                result = selector.select(changed)
+            except Exception as error:
+                logging.warning(f"Host test selection for {package} failed: {error!r}")
+                selection["packages"][package] = {
+                    "decision": hts.FULL,
+                    "full_reasons": [f"selection failed: {error!r}"],
+                }
+                continue
+            entry = {"decision": result.decision, "dscs": dscs}
+            if result.decision == hts.FULL:
+                entry["full_reasons"] = result.full_reasons
+                entry["unresolved"] = [{"path": p, "reason": r} for p, r in sorted(result.unresolved.items())]
+            else:
+                entry["tests"] = selector.tests_for_output(result)
+            entry["notes"] = result.notes
+            selection["packages"][package] = entry
+        return selection
+
+    def _get_host_test_dscs(self, package: str) -> tuple:
+        """Return (host DSCs of the package, reason when there are none)."""
+        dscs = self.PlatformSettings.GetHostTestDscs(package)
+        if dscs is None:
+            pkg_path = self.edk2_path_obj.GetAbsolutePathOnThisSystemFromEdk2RelativePath(package)
+            ci_file = Path(pkg_path or package) / f"{package}.ci.yaml"
+            try:
+                with open(ci_file, "r") as f:
+                    data = yaml.safe_load(f) or {}
+            except (OSError, yaml.YAMLError) as e:
+                return ([], f"cannot read {package}.ci.yaml: {e}")
+            dsc = ((data.get("HostUnitTestCompilerPlugin") or {}).get("DscPath") or "").strip()
+            dscs = [f"{package}/{dsc}"] if dsc else []
+        if not dscs:
+            return ([], "no host-based unit test DSC for the package")
+        return ([d.replace("\\", "/") for d in dscs], None)
+
+    def _report_host_test_selection(self, selection: dict) -> None:
+        """Log the host test selection of every package."""
+        self.logger.log(edk2_logging.SECTION, "Host Test Selection")
+        for package, entry in selection["packages"].items():
+            if entry["decision"] == hts.FULL:
+                self.logger.critical(f"{package}: FULL")
+                for reason in entry["full_reasons"]:
+                    self.logger.critical(f"  Reason: {reason}")
+            else:
+                self.logger.critical(f"{package}: SELECTED {len(entry['tests'])} host test(s)")
+                for test in entry["tests"]:
+                    self.logger.critical(f"  {test['inf']}  Reason: {'; '.join(test['reasons'])}")
+            for note in entry.get("notes", []):
+                self.logger.info(f"  Note: {note}")
+
+    def _get_git_root(self) -> str:
+        """Return the root of the git repository that git diff paths are relative to."""
+        output = StringIO()
+        if RunCmd("git", "rev-parse --show-toplevel", outstream=output, logging_level=logging.DEBUG) == 0:
+            root = output.getvalue().strip()
+            if root:
+                return os.path.normpath(root)
+        return os.path.abspath(os.getcwd())
+
+    def _get_changed_files_with_status(self, base_branch: str) -> tuple:
+        """Get the files that changed in this PR with their status, A (added), M (modified) or D (deleted).
+
+        Compares the same trees as `_get_files_that_changed_in_this_pr`. A rename is a delete and an add.
+
+        Returns:
+            (int, list[hts.ChangedFile]): error code, changed files with workspace relative paths
+        """
+        output = StringIO()
+        rc = RunCmd(
+            "git", f"diff --name-status --no-renames {base_branch} HEAD", outstream=output, logging_level=logging.DEBUG
+        )
+        if rc != 0:
+            self.logger.critical(f"git diff returned error return value: {rc}")
+            return (rc, [])
+
+        changes = []
+        for line in output.getvalue().splitlines():
+            status, _, path = line.partition("\t")
+            if path:
+                changes.append(hts.ChangedFile(path.strip(), status.strip()[:1].upper()))
+        return (0, changes)
 
     def _get_unique_module_infs_changed(self, files: list) -> list:
         """Returns a list of edk2 relative paths to modules infs that have changed files."""
