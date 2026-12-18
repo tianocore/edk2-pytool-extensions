@@ -29,7 +29,10 @@ The `fpdt_parser.py` tool accepts the following arguments:
 - `-t` or `--output_text`: Specifies the name of the output text file to store the parsed FPDT information.
 - `-x` or `--output_xml`: Specifies the name of the output XML file to store the parsed FPDT information.
 - `-b` or `--input_bin`: Specifies the name of the input binary file containing the FBPT data. If not provided, the
-  tool will attempt to retrieve the data directly from the system firmware.
+  tool will attempt to retrieve the data directly from the system firmware. Name the file
+  `FBPT_<ModelName>_<UefiVersion>.bin`, for example `FBPT_MyDevice_1.2.3.bin`. The model name and UEFI version in the
+  output are taken from the file name. The UEFI version may contain only digits and dots. Any other name gives `N/A`
+  for both.
 
 ### Steps to Run
 

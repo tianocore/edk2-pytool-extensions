@@ -1176,13 +1176,13 @@ class TestParser:
         assert mock_app.model == "N/A"
 
     def test_get_uefi_model_complete_file_name(self) -> None:
-        """Tests get_uefi_model when a valid file name is given."""
+        """Tests get_uefi_model when a valid FBPT_<ModelName>_<UefiVer>.bin file name is given."""
         mock_app = self.mock_parser_app(
             mock_get_uefi_version_model=ParserApp.get_uefi_version_model,
-            input_fbpt_bin="FBPT_TestUEFI_1.2.3.bin",
+            input_fbpt_bin="FBPT_TestModel_1.2.3.bin",
         )
-        assert mock_app.uefi_version == "TestUEFI"
-        assert mock_app.model == "1.2.3"
+        assert mock_app.model == "TestModel"
+        assert mock_app.uefi_version == "1.2.3"
 
     def test_text_write(self) -> None:
         """Tests writing the header to the output file."""
