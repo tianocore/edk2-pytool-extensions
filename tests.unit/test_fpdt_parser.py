@@ -8,6 +8,7 @@ import pytest
 if sys.platform != "win32":
     pytest.skip("Skipping test_fpdt_parser tests: not running on Windows", allow_module_level=True)
 
+import json
 import os
 import struct
 import types
@@ -46,6 +47,8 @@ from edk2toolext.perf.fpdt_parser import (
     get_model,
     get_uefi_version,
 )
+
+FAT_GUID = "961578FE-B6B7-44C3-AF35-6BC705CD2B1F"
 
 
 class TestAcpiTableHeader:
@@ -1062,6 +1065,8 @@ class TestParser:
         output_text_file: str = None,
         output_xml_file: str = None,
         input_fbpt_bin: str = "FBPT_TestModel_TestUEFI.bin",
+        output_chrome_trace_file: str = None,
+        src_tree_root: Optional[List[str]] = None,
     ) -> ParserApp:
         """Mocks parsing functionality. If any of the function arguments are None, they will default to a no-op mock."""
         if mock_handle_output_file is None:
@@ -1083,6 +1088,8 @@ class TestParser:
                 output_text_file=output_text_file,
                 output_xml_file=output_xml_file,
                 input_fbpt_bin=input_fbpt_bin,
+                output_chrome_trace_file=output_chrome_trace_file,
+                src_tree_root=src_tree_root,
             )
         )
 
@@ -1111,6 +1118,8 @@ class TestParser:
                 output_text_file=output_text_file,
                 output_xml_file=output_xml_file,
                 input_fbpt_bin=input_fbpt_bin,
+                output_chrome_trace_file=output_chrome_trace_file,
+                src_tree_root=src_tree_root,
             )
 
             app.text_log = mock.Mock(spec=["write", "close"])
@@ -1305,6 +1314,52 @@ class TestParser:
             mock_app.fbpt_tree.append.assert_any_call("<Record1></Record1>")
             mock_app.xml_tree.append.assert_any_call(mock_app.fbpt_tree)
             mock_app.text_log.write.assert_any_call("Record1")
+
+    def test_handle_output_file_chrome_trace_too_short(self) -> None:
+        """Tests error handling of handle_output_file when the Chrome trace filename is too short."""
+        with pytest.raises(ValueError):
+            self.mock_parser_app(
+                mock_handle_output_file=ParserApp.handle_output_file,
+                output_chrome_trace_file="e",
+            )
+
+    def _write_entry_point_trace(self, src_tree_root: Optional[List[str]] = None) -> dict:
+        """Runs write_records on one entry point start and end record with -c, and returns the trace document."""
+        trace_path = os.path.join(self.temp_dir, "boot.trace.json")
+        mock_app = self.mock_parser_app(output_chrome_trace_file=trace_path, src_tree_root=src_tree_root)
+        mock_app.options.output_text_file = None
+        mock_app.options.output_xml_file = None
+        mock_app.model, mock_app.uefi_version = "TestModel", "1.2.3"
+
+        records = []
+        for progress_id, ms in ((0x1, "1.000000"), (0x2, "4.500000")):
+            record = mock.Mock()
+            record.to_xml.return_value = ET.fromstring(
+                f'<GuidEvent><ProgressID Value="0x{progress_id:X}" />'
+                f'<Timestamp ValueInMilliseconds="{ms}" /><GUID Value="{FAT_GUID}" /></GuidEvent>'
+            )
+            records.append(record)
+
+        assert mock_app.write_records(records) == 2
+        with open(trace_path, encoding="utf-8") as trace_file:
+            return json.load(trace_file)
+
+    def test_write_records_chrome_trace(self) -> None:
+        """Tests that write_records pairs the start and end records and writes them as a Chrome trace."""
+        document = self._write_entry_point_trace()
+        (event,) = [e for e in document["traceEvents"] if e["ph"] == "X"]
+        assert (event["name"], event["ts"], event["dur"]) == (f"Entry: {FAT_GUID}", 1000.0, 3500.0)
+        assert document["otherData"]["model"] == "TestModel"
+
+    def test_write_records_chrome_trace_names_modules_from_source_tree(self) -> None:
+        """Tests that -s names modules in the Chrome trace by the BASE_NAME of their INF file."""
+        src_tree = self.temp_dir / "src"
+        src_tree.mkdir()
+        (src_tree / "Fat.inf").write_text(f"[Defines]\n  BASE_NAME = Fat\n  FILE_GUID = {FAT_GUID}\n", encoding="utf-8")
+
+        document = self._write_entry_point_trace([str(src_tree)])
+        (event,) = [e for e in document["traceEvents"] if e["ph"] == "X"]
+        assert event["name"] == "Entry: Fat"
 
 
 @pytest.fixture(scope="function", autouse=True)

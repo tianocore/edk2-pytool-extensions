@@ -4,6 +4,7 @@ This package provides tools for analyzing and reporting firmware performance dat
 
 Modules:
     - fpdt_parser: Parses Firmware Performance Data Table (FPDT) and Firmware Basic Performance Table (FBPT) data.
+    - fpdt_trace: Pairs FBPT start and end records and writes them as a Chrome trace for fpdt_parser -c.
     - perf_report_generator: Generates performance reports in text and HTML formats from FPDT XML data.
 
 Usage:

@@ -45,15 +45,19 @@ Functions:
 
 Usage:
     This script can be executed as a standalone tool to parse FPDT and FBPT data. It supports command-line
-    arguments for specifying input binary files, output text files, and output XML files.
+    arguments for specifying input binary files, output text files, output XML files, and output Chrome trace files.
 
 Command-line Arguments:
     -t, --output_text: Name of the output text file to store FPDT information.
     -x, --output_xml: Name of the output XML file to store FPDT information.
+    -c, --output_chrome_trace: Name of the output Chrome trace event file (JSON) for the Chrome Performance tab.
+    -s, --src_tree_root: Root(s) of UEFI code trees to scan for module names used in the Chrome trace.
     -b, --input_bin: Name of the input binary file containing the FBPT.
 
 Example:
     python fpdt_parser.py -x fpdt_output.xml
+    python fpdt_parser.py -c boot.trace.json
+    python fpdt_parser.py -b FBPT_MyDevice_1.2.3.bin -c boot.trace.json -s MyPlatform MU_BASECORE
 """
 
 import argparse
@@ -78,6 +82,9 @@ from ctypes import (
 from io import TextIOWrapper
 from typing import BinaryIO
 from xml.dom import minidom
+
+from edk2toolext.perf.fpdt_trace import build_trace, write_chrome_trace
+from edk2toolext.perf.perf_report_generator import parse_source_tree
 
 FPDT_PARSER_VER = "3.00"
 
@@ -1463,6 +1470,21 @@ class ParserApp:
             default=None,
         )
         parser.add_argument(
+            "-c",
+            "--output_chrome_trace",
+            dest="output_chrome_trace_file",
+            help="Name of the output Chrome trace event file (JSON) to open in the Chrome Performance tab",
+            default=None,
+        )
+        parser.add_argument(
+            "-s",
+            "--src_tree_root",
+            dest="src_tree_root",
+            nargs="*",
+            help="Root(s) of UEFI code trees to scan for module names, used by the Chrome trace output",
+            default=None,
+        )
+        parser.add_argument(
             "-b",
             "--input_bin",
             dest="input_fbpt_bin",
@@ -1495,6 +1517,11 @@ class ParserApp:
             if len(self.options.output_xml_file) < 2:
                 logging.critical("The output XML file parameter is invalid")
                 raise ValueError("Output XML file name must be at least 2 characters long")
+
+        if self.options.output_chrome_trace_file:
+            if len(self.options.output_chrome_trace_file) < 2:
+                logging.critical("The output Chrome trace file parameter is invalid")
+                raise ValueError("Output Chrome trace file name must be at least 2 characters long")
 
         if self.options.output_text_file:
             if len(self.options.output_text_file) < 2:
@@ -1661,7 +1688,26 @@ class ParserApp:
             self.text_log.write(f"\nFBPT Record count: {len(fbpt_records_list)}\n")
             self.text_log.close()
 
+        if self.options.output_chrome_trace_file:
+            self.write_chrome_trace(fbpt_records_list)
+
         return len(fbpt_records_list)
+
+    def write_chrome_trace(self, fbpt_records_list: list) -> None:
+        """Pairs the FBPT start and end records and writes them as a Chrome trace event file."""
+        guids: dict[str, str] = {}
+        if self.options.src_tree_root:
+            parse_source_tree(self.options.src_tree_root, guids)
+        trace = build_trace(
+            (record.to_xml() for record in fbpt_records_list),
+            guids,
+            model=self.model,
+            uefi_version=self.uefi_version,
+        )
+        for message in trace.messages:
+            logging.info(message)
+        with open(self.options.output_chrome_trace_file, "w", encoding="utf-8", newline="\n") as trace_file:
+            write_chrome_trace(trace, trace_file)
 
 
 def main() -> None:
