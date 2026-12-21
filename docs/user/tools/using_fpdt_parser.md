@@ -32,7 +32,21 @@ The `fpdt_parser.py` tool accepts the following arguments:
   tool will attempt to retrieve the data directly from the system firmware. Name the file
   `FBPT_<ModelName>_<UefiVersion>.bin`, for example `FBPT_MyDevice_1.2.3.bin`. The model name and UEFI version in the
   output are taken from the file name. The UEFI version may contain only digits and dots. Any other name gives `N/A`
-  for both.
+  for both. To capture the file from the UEFI shell, see
+  [Capture the FBPT Binary from the UEFI Shell](#capture-the-fbpt-binary-from-the-uefi-shell).
+
+### Capture the FBPT Binary from the UEFI Shell
+
+Run [FbptDump.efi](https://github.com/microsoft/mu_plus/tree/HEAD/UefiTestingPkg/PerfTests/FbptDump) from mu_plus
+(`UefiTestingPkg/PerfTests/FbptDump`) in the UEFI shell. It writes the FBPT to `FBPT_<ModelName>_<UefiVersion>.bin` in
+the current directory, named from SMBIOS, and covers the boot up to the shell:
+
+```text
+FS0:\> FbptDump.efi
+Wrote to file FBPT_MyDevice_1.2.3.bin
+```
+
+Pass the file with `-b`. If it is named `FBPT.bin` or has other characters in the name, rename it as described above.
 
 ### Steps to Run
 
@@ -57,7 +71,8 @@ The `fpdt_parser.py` tool accepts the following arguments:
 - **XML File**:
   The XML file will store the same information in a structured format, suitable for further processing or analysis.
   In particular, the XML file can be directly provided as input to the `perf_report_generator.py` tool for generating
-  a performance report.
+  a performance report, or to the `fpdt_flame_chart.py` tool for viewing the boot as a flame chart in the Chrome or
+  Edge developer tools.
 
 ### Troubleshooting
 
