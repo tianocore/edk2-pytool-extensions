@@ -5,7 +5,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 
 Builds a timeline of the firmware boot from Firmware Basic Boot Performance Table (FBPT) records and writes it as a
 trace event file (the Chrome trace event format). The Performance tab of the Chrome and Edge developer tools draws the
-file as a flame chart, and other trace viewers, such as chrome://tracing and edge://tracing, open it too.
+file as a flame chart.
 
 The FBPT is a trace: each measurement is a start record and an end record. This tool pairs the records into
 intervals and nests every interval under the interval that contains it. It reads the records from the XML file that
@@ -46,7 +46,7 @@ from typing import BinaryIO, Iterable, Optional, TextIO
 from edk2toolext.perf import perf_report_generator
 from edk2toolext.perf.perf_report_generator import parse_source_tree
 
-FPDT_FLAME_CHART_VER = "1.00"
+FPDT_FLAME_CHART_VER = "1.01"
 
 # Labels for the start progress IDs defined in MdePkg/Include/Library/PerformanceLib.h, shared with the HTML report.
 # The matching end ID is the start ID + 1.
@@ -55,11 +55,10 @@ PROGRESS_ID_KIND = {
 }
 EVENT_PROGRESS_ID = int(perf_report_generator.EVENT_PROGRESS_ID, 16)
 
-# Phase spans (PEI, DXE, BDS) start in one module and end in another. They overlap the module work, so they get a
-# track of their own instead of joining the call nesting.
+# Phase spans (PEI, DXE, BDS) start in one module and end in another. They are the roots of the Main tree, so the
+# Performance tab draws them as the top row and its call tree totals the work in each phase. A span that crosses a
+# phase boundary is clipped to the phase end.
 PHASE_KIND = "Crossmodule"
-LANE_MAIN = "Main"
-LANE_PHASES = "Phases"
 
 # Shown in place of a GUID or string that the record does not have.
 UNKNOWN = "UNKNOWN"
@@ -72,8 +71,8 @@ BASIC_BOOT_FIELDS = (
     ("ExitBootServicesExit", "ExitBootServices exit"),
 )
 
-# Track (thread) IDs for the trace event format, in display order.
-TRACKS = ((1, LANE_PHASES), (2, LANE_MAIN), (3, "Events"), (4, "Milestones"))
+# Track (thread) IDs and names for the trace event format. The Performance tab shows the busiest track first.
+TRACKS = ((1, "Main"), (2, "Events"), (3, "Milestones"))
 
 
 class Interval:
@@ -85,7 +84,6 @@ class Interval:
         start (float): Start time in milliseconds.
         end (float): End time in milliseconds.
         guid (str): GUID of the module (or of the caller for event records).
-        lane (str): LANE_MAIN or LANE_PHASES.
         open (bool): True if no end record was found and the interval was closed at the end of the trace.
         clipped (bool): True if the interval ended after its parent and was cut at the parent's end.
         children (list[Interval]): Intervals nested inside this one, in start order.
@@ -98,7 +96,6 @@ class Interval:
         start: float,
         end: float,
         guid: str = "",
-        lane: str = LANE_MAIN,
         open: bool = False,
         clipped: bool = False,
     ) -> None:
@@ -108,7 +105,6 @@ class Interval:
         self.start = start
         self.end = end
         self.guid = guid
-        self.lane = lane
         self.open = open
         self.clipped = clipped
         self.children: list[Interval] = []
@@ -138,8 +134,8 @@ class BootTrace:
     """Everything built from one FBPT.
 
     Attributes:
-        main (list[Interval]): Roots of the module and code span tree.
-        phases (list[Interval]): Roots of the phase tree (PEI, DXE, BDS).
+        main (list[Interval]): Roots of the interval tree. Phases (PEI, DXE, BDS) are roots, with the module work and
+            code spans nested under them.
         instants (list[Instant]): PERF_EVENT points.
         milestones (list[Instant]): Non-zero fields of the basic boot performance record.
         messages (list[str]): Records that could not be paired or had to be adjusted.
@@ -150,7 +146,6 @@ class BootTrace:
     def __init__(self, model: str = "", uefi_version: str = "") -> None:
         """Create an empty trace for the given system."""
         self.main: list[Interval] = []
-        self.phases: list[Interval] = []
         self.instants: list[Instant] = []
         self.milestones: list[Instant] = []
         self.messages: list[str] = []
@@ -279,7 +274,6 @@ def _pair_records(records: Iterable[ET.Element], guids: dict[str, str], trace: B
                 start=_timestamp(start),
                 end=time,
                 guid=_guid(record) or "",
-                lane=LANE_PHASES if kind == PHASE_KIND else LANE_MAIN,
             )
         )
 
@@ -294,7 +288,6 @@ def _pair_records(records: Iterable[ET.Element], guids: dict[str, str], trace: B
                     start=_timestamp(start),
                     end=last_time,
                     guid=_guid(start) or "",
-                    lane=LANE_PHASES if kind == PHASE_KIND else LANE_MAIN,
                     open=True,
                 )
             )
@@ -310,7 +303,7 @@ def build_tree(intervals: list[Interval], messages: list[str]) -> list[Interval]
     that the result is a proper tree.
 
     Args:
-        intervals (list[Interval]): Intervals of one lane.
+        intervals (list[Interval]): Intervals to nest.
         messages (list[str]): List that receives a message for each clipped interval.
 
     Returns:
@@ -318,7 +311,8 @@ def build_tree(intervals: list[Interval], messages: list[str]) -> list[Interval]
     """
     roots: list[Interval] = []
     stack: list[Interval] = []
-    for interval in sorted(intervals, key=lambda i: (i.start, -i.end)):
+    # A phase that starts together with another interval becomes its parent, so phases stay at the top.
+    for interval in sorted(intervals, key=lambda i: (i.start, i.kind != PHASE_KIND, -i.end)):
         while stack and stack[-1].end <= interval.start:
             stack.pop()
         if stack:
@@ -353,23 +347,38 @@ def build_trace(
         uefi_version (str): UEFI version of the system.
 
     Returns:
-        BootTrace: The phase and main trees, instants, milestones and messages.
+        BootTrace: The interval tree, instants, milestones and messages.
     """
     guids = guids or {}
     trace = BootTrace(model=model, uefi_version=uefi_version)
     intervals = _pair_records(records, guids, trace)
-    trace.main = build_tree([i for i in intervals if i.lane == LANE_MAIN], trace.messages)
-    trace.phases = build_tree([i for i in intervals if i.lane == LANE_PHASES], trace.messages)
+    _number_repeated_phases(intervals)
+    trace.main = build_tree(intervals, trace.messages)
     trace.instants.sort(key=lambda i: i.time)
     return trace
+
+
+def _number_repeated_phases(intervals: list[Interval]) -> None:
+    """Add "#2", "#3", ... to the second and later phases of the same name, in start order.
+
+    BDS ends its phase and starts a new one before it starts each boot option image, so one boot has several BDS
+    phases. A call tree view merges root frames that share a name, which would add them up into one BDS total.
+    """
+    seen: dict[str, int] = {}
+    for interval in sorted((i for i in intervals if i.kind == PHASE_KIND), key=lambda i: i.start):
+        suffix = " (open)" if interval.open else ""
+        base = interval.name.removesuffix(suffix)
+        seen[base] = seen.get(base, 0) + 1
+        if seen[base] > 1:
+            interval.name = f"{base} #{seen[base]}{suffix}"
 
 
 def write_trace_events(trace: BootTrace, out: TextIO) -> None:
     """Write the trace in the trace event format.
 
-    Intervals become complete ("X") events on a "Phases" or "Main" track, PERF_EVENT points become instant events on
-    an "Events" track, and the basic boot record fields become instant events on a "Milestones" track. Timestamps are
-    in microseconds, as the format requires.
+    Intervals become complete ("X") events on a "Main" track, PERF_EVENT points become instant ("I") events on an
+    "Events" track, and the basic boot record fields become instant events on a "Milestones" track. Timestamps are in
+    microseconds, as the format requires.
 
     Args:
         trace (BootTrace): The trace to write.
@@ -379,7 +388,6 @@ def write_trace_events(trace: BootTrace, out: TextIO) -> None:
     events: list[dict] = [{"name": "process_name", "ph": "M", "pid": 1, "args": {"name": "Firmware boot"}}]
     for number, name in TRACKS:
         events.append({"name": "thread_name", "ph": "M", "pid": 1, "tid": number, "args": {"name": name}})
-        events.append({"name": "thread_sort_index", "ph": "M", "pid": 1, "tid": number, "args": {"sort_index": number}})
 
     def us(ms: float) -> float:
         return round(ms * 1000.0, 3)
@@ -398,21 +406,23 @@ def write_trace_events(trace: BootTrace, out: TextIO) -> None:
                 "ts": us(interval.start),
                 "dur": us(interval.duration),
                 "pid": 1,
-                "tid": tid[interval.lane],
+                "tid": tid["Main"],
                 "args": args,
             }
         )
         for child in interval.children:
             walk(child)
 
-    for root in trace.phases + trace.main:
+    for root in trace.main:
         walk(root)
     for track, instants in (("Events", trace.instants), ("Milestones", trace.milestones)):
         for instant in instants:
+            # "I" rather than the equivalent "i": the Performance tab of the Chrome and Edge developer tools reads
+            # only "I", and drops a track that has nothing else.
             events.append(
                 {
                     "name": instant.name,
-                    "ph": "i",
+                    "ph": "I",
                     "s": "t",
                     "ts": us(instant.time),
                     "pid": 1,

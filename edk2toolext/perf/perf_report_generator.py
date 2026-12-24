@@ -389,6 +389,10 @@ def parse_source_tree(src_tree_root: list[str], guids: dict[str, str]) -> None:
         guids (dict[str, str]): Dictionary to store parsed GUIDs.
     """
     for src_tree in src_tree_root:
+        if not os.path.isdir(src_tree):
+            # os.walk yields nothing for a missing directory, which would leave every GUID unnamed without a hint.
+            logging.error(f"Source tree root is not a directory, skipping it: {os.path.abspath(src_tree)}")
+            continue
         logging.critical(f"Parsing Code Tree for GUIDs: {src_tree}")
         parse_guids_in_directory(src_tree, guids)
 
