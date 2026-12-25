@@ -12,7 +12,8 @@ Our CI tools simplify the process of creating and running
 [CI build plugins](/features/creating_plugins.md#ci-build-plugins) on packages within any
 repository, not just a platform repository. We even provide a simple means to
 filter which packages are tested based off which files have been changed
-through `edk2_pr_eval.py`/`stuart_pr_eval.exe`. These packages do not need to
+through `edk2_pr_eval.py`/`stuart_pr_eval.exe` (see [PR Evaluation](/features/pr_eval.md),
+which can also select the host-based unit tests of each package). These packages do not need to
 be tied to a platform either; they can be in the platform repository or in a
 separate repository. Some examples of `CiBuildPlugins` are uncrustify audits,
 guid audits, package builds, etc.
