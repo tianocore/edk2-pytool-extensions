@@ -23,6 +23,7 @@ from edk2toolext.perf.perf_report_generator import (
     main,
     parse_fpdt_records,
     parse_guids_in_directory,
+    parse_source_tree,
     write_html_report,
 )
 
@@ -1104,6 +1105,14 @@ class TestParseSourceTree(unittest.TestCase):
         parse_guids_in_directory(self.test_dir, self.guid_dict)
         self.assertIn(BASE_LIB_FILE_GUID, self.guid_dict)
         self.assertEqual(self.guid_dict[BASE_LIB_FILE_GUID], "BaseLib")
+
+    def test_missing_source_tree_root_is_reported(self) -> None:
+        """A root that is not a directory, such as a relative path from the wrong directory, is logged as an error."""
+        missing = os.path.join(self.test_dir, "NoSuchPkg")
+        with self.assertLogs(level="ERROR") as logs:
+            parse_source_tree([missing], self.guid_dict)
+        self.assertIn(missing, logs.output[0])
+        self.assertEqual(self.guid_dict, {})
 
 
 class TestParseFdptRecords(unittest.TestCase):

@@ -114,20 +114,41 @@ def test_binding_start_pairs_by_driver_and_controller() -> None:
     assert _names(trace.main) == ["Start: Fat on PciRoot(0x0)/Sata(0x0)", "Start: Fat on handle 0xB"]
 
 
-def test_phases_go_to_their_own_lane_and_pair_across_modules() -> None:
-    """Crossmodule records pair by string even though start and end come from different modules."""
+def test_phases_are_roots_and_pair_across_modules() -> None:
+    """Crossmodule records pair by string across modules, and the phase is the parent of the work inside it."""
     trace = build_trace(
         [
             _rec("DynamicStringEvent", 0x50, 1.0, PEI_CORE, "PEI"),
-            _rec("DynamicStringEvent", 0x40, 2.0, PEI_CORE, "PreMem"),
+            _rec("DynamicStringEvent", 0x40, 1.0, PEI_CORE, "PreMem"),
             _rec("DynamicStringEvent", 0x41, 3.0, PEI_CORE, "PreMem"),
             _rec("DynamicStringEvent", 0x51, 4.0, DXE_CORE, "PEI"),
         ],
         GUIDS,
     )
-    assert _names(trace.phases) == ["PEI"]
-    assert trace.phases[0].lane == fpdt_flame_chart.LANE_PHASES
-    assert _names(trace.main) == ["PeiCore: PreMem"]
+    assert _names(trace.main) == ["PEI"]
+    assert _names(trace.main[0].children) == ["PeiCore: PreMem"]
+
+
+def test_repeated_phases_are_numbered_and_bound_the_work() -> None:
+    """Each BDS phase after the first gets a number, and a span that crosses a phase boundary is clipped."""
+    trace = build_trace(
+        [
+            _rec("DynamicStringEvent", 0x50, 1.0, BDS, "BDS"),
+            _rec("DynamicStringEvent", 0x40, 2.0, BDS, "BdsAttempt"),
+            _rec("DynamicStringEvent", 0x51, 3.0, BDS, "BDS"),
+            _rec("DynamicStringEvent", 0x50, 3.0, BDS, "BDS"),
+            _rec("DynamicStringEvent", 0x41, 4.0, BDS, "BdsAttempt"),
+            _rec("DynamicStringEvent", 0x51, 5.0, BDS, "BDS"),
+            _rec("DynamicStringEvent", 0x50, 5.0, BDS, "BDS"),
+            _rec("GuidEvent", 0x01, 6.0, FAT),
+            _rec("GuidEvent", 0x02, 7.0, FAT),
+        ],
+        GUIDS,
+    )
+    assert _names(trace.main) == ["BDS", "BDS #2", "BDS #3 (open)"]
+    (attempt,) = trace.main[0].children
+    assert attempt.clipped and attempt.end == 3.0
+    assert _names(trace.main[2].children) == ["Entry: Fat"]
 
 
 def test_partial_overlap_is_clipped_to_the_parent() -> None:
@@ -160,7 +181,6 @@ def test_unmatched_records_are_reported_and_open_starts_closed() -> None:
     )
     assert _names(trace.main) == ["Entry: BdsDxe (open)"]
     assert trace.main[0].open and trace.main[0].end == 9.0
-    assert trace.phases == []
     assert any("End record without a start" in m for m in trace.messages)
     assert any("Start record without an end" in m for m in trace.messages)
 
@@ -200,8 +220,8 @@ def test_missing_guid_and_string_are_named_unknown() -> None:
         ],
         GUIDS,
     )
-    assert _names(trace.phases) == ["UNKNOWN"]
-    assert _names(trace.main) == ["Entry: UNKNOWN", "Signal: UNKNOWN (UNKNOWN)"]
+    assert _names(trace.main) == ["UNKNOWN"]
+    assert _names(trace.main[0].children) == ["Entry: UNKNOWN", "Signal: UNKNOWN (UNKNOWN)"]
 
 
 def test_custom_progress_ids_pair_by_low_nibble() -> None:
@@ -221,7 +241,7 @@ def test_build_tree_keeps_touching_intervals_as_siblings() -> None:
 
 
 def test_trace_events_tracks_events_and_milestones() -> None:
-    """Intervals go to the Phases and Main tracks in microseconds; events and milestones are instants."""
+    """Intervals go to the Main track in microseconds, phases first; events and milestones are instants."""
     trace = build_trace(
         [
             _basic(ResetEnd=0.0, OSLoaderStartImageStart=8.5),
@@ -245,17 +265,18 @@ def test_trace_events_tracks_events_and_milestones() -> None:
     events = document["traceEvents"]
 
     tracks = {e["tid"]: e["args"]["name"] for e in events if e["name"] == "thread_name"}
-    assert tracks == {1: "Phases", 2: "Main", 3: "Events", 4: "Milestones"}
+    assert tracks == {1: "Main", 2: "Events", 3: "Milestones"}
 
     complete = [e for e in events if e["ph"] == "X"]
     assert [(e["name"], tracks[e["tid"]], e["ts"], e["dur"]) for e in complete] == [
-        ("PEI", "Phases", 0.0, 1000.0),
+        ("PEI", "Main", 0.0, 1000.0),
         ("BdsDxe: Connect", "Main", 2000.0, 7000.0),
         ("Start: Fat on handle 0xA", "Main", 3000.0, 1000.0),
         ("Start: Fat on handle 0xA", "Main", 5000.0, 2000.0),
     ]
     assert complete[1]["args"] == {"guid": BDS, "self_ms": 4.0}
-    instants = [(e["name"], tracks[e["tid"]], e["ts"]) for e in events if e["ph"] == "i"]
+    # The developer tools read only "I" as an instant event, not the equivalent "i".
+    instants = [(e["name"], tracks[e["tid"]], e["ts"]) for e in events if e["ph"] == "I"]
     assert instants == [("PeiCore: SEC", "Events", 500.0), ("OS loader StartImage", "Milestones", 8500.0)]
     assert document["otherData"]["model"] == "TestModel"
 
