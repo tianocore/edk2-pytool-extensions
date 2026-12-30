@@ -48,6 +48,20 @@ specified by your platform.
 stuart_setup -c path/to/SettingsFile.py
 ```
 
+If an earlier setup failed or was interrupted, stuart_setup restores the missing files
+of submodules that were already cloned. It does not overwrite local files. If a local
+file blocks a submodule, setup reports an error. Move or remove the file, and run
+stuart_setup again.
+
+If setup was interrupted while Git wrote the files of a submodule, those files also block
+the submodule. The error message gives a command that completes the checkout. The command
+overwrites local files that are also in the commit.
+
+With `--force`, setup overwrites these files, also in nested submodules. Use `--force` also
+if a nested submodule uses a commit that is no longer available, and a newer commit of its
+parent submodule corrects this. `--force` deletes all local changes in the workspace and in
+the required submodules.
+
 ## stuart_update
 
 Stuart_update is responsible for downloading all other required external

@@ -308,6 +308,7 @@ def process_submodules_from_ci_file(
     abs_file_system_path: os.PathLike,
     ci_file: str,
     omnicache_path: Optional[os.PathLike] = None,
+    force: bool = False,
 ) -> None:
     """Processes the submodules of the repo.
 
@@ -315,6 +316,7 @@ def process_submodules_from_ci_file(
         abs_file_system_path (os.PathLike): Directory toplevel repo cloned in.
         ci_file (str): str of path to the CI file relative to repo.
         omnicache_path (PathLike | None): Git reference for submodules selected by the CI file.
+        force (bool): If local files in a submodule that was never checked out can be overwritten.
     """
     CISettingFile = Path(abs_file_system_path, ci_file)
     if CISettingFile.is_file():
@@ -329,7 +331,7 @@ def process_submodules_from_ci_file(
 
             for submodule in submodule_list:
                 try:
-                    submodule_resolve(workspace_path, submodule, omnicache_path=omnicache_path)
+                    submodule_resolve(workspace_path, submodule, omnicache_path=omnicache_path, force=force)
                 except InvalidGitRepositoryError:
                     logging.error(f"Error when trying to resolve {submodule.path}")
                     logging.error(f"Invalid Git Repository at {submodule.path}")
@@ -427,7 +429,7 @@ def clone_repo(abs_file_system_path: os.PathLike, DepObj: dict) -> tuple:
 
     # Repo cloned, perform submodule update if necessary
     if reference and recurse:
-        repo.git.submodule("update", "--init", "--recursive", "--reference", reference)
+        _update_submodules(repo, recursive=True, reference=reference)
     repo.close()
     return (dest, True)
 
@@ -467,6 +469,14 @@ def checkout(
             except KeyError:
                 logging.error(f"Failed to find 'CIFile' 'Recurse' section {dep['Recurse']}")
 
+        def recover_missing_submodules() -> None:
+            try:
+                _recover_missing_submodules(repo, reference=reference)
+            except Exception as e:
+                if not ignore_dep_state_mismatch:
+                    raise
+                logger.warning(f"Dependency {dep['Path']} has missing submodules.  Ignore state allowed. {e}")
+
         if "Commit" in dep:
             commit = dep["Commit"]
             if update_ok or force:
@@ -476,15 +486,13 @@ def checkout(
                 except GitCommandError:
                     repo.git.fetch()
                     repo.git.checkout(commit)
-                if reference:
-                    if recurse:
-                        repo.git.submodule("update", "--init", "--recursive", "--reference", reference.as_posix())
-                else:
-                    if recurse:
-                        repo.git.submodule("update", "--init", "--recursive")
+                if recurse:
+                    _update_submodules(repo, recursive=True, reference=reference)
             else:
                 head = details["Head"]
                 if commit in [head["HexSha"], head["HexShaShort"]]:
+                    if recurse:
+                        recover_missing_submodules()
                     logger.debug(f"Dependency {dep['Path']} state ok without update")
                 elif ignore_dep_state_mismatch:
                     logger.warning(
@@ -512,14 +520,12 @@ def checkout(
                     repo.remotes.origin.config_writer.set_value("fetch", refspec).release()
                     repo.git.fetch()
                     repo.git.checkout(branch)
-                if reference:
-                    if recurse:
-                        repo.git.submodule("update", "--init", "--recursive", "--reference", reference.as_posix())
-                else:
-                    if recurse:
-                        repo.git.submodule("update", "--init", "--recursive")
+                if recurse:
+                    _update_submodules(repo, recursive=True, reference=reference)
             else:
                 if details["Branch"] == dep["Branch"]:
+                    if recurse:
+                        recover_missing_submodules()
                     logger.debug(f"Dependency {dep['Path']} state ok without update")
                 elif ignore_dep_state_mismatch:
                     logger.warning(
@@ -584,8 +590,264 @@ def submodule_clean(abs_file_system_path: os.PathLike, submodule: dict) -> None:
             clean(os.path.join(abs_file_system_path, submodule.path))
 
 
+def _submodule_commits(repo: Repo, paths: Optional[list[str]] = None) -> dict[str, str]:
+    """Returns the path and the recorded commit of each submodule. If paths is not set, returns all submodules.
+
+    A submodule with a merge conflict has no single recorded commit, so it is not included. Git also does not update it.
+    """
+    commits = {}
+    for entry in filter(None, repo.git.ls_files("--stage", "-z", "--", *(paths or [])).split("\0")):
+        # The format is "<mode> <commit> <stage>\t<path>". Git uses mode 160000 for submodules, and stages 1 to 3 for
+        # merge conflicts.
+        details, path = entry.split("\t", 1)
+        mode, commit, stage = details.split(" ")
+        if mode == "160000" and stage == "0":
+            commits[path] = commit
+    return commits
+
+
+def _has_commit(repo: Repo, commit: str) -> bool:
+    """Returns if the commit is in the local repository."""
+    try:
+        repo.git.cat_file("-e", f"{commit}^{{commit}}")
+        return True
+    except GitCommandError:
+        return False
+
+
+def _fetch_commit(submodule: Repo, commit: str) -> None:
+    """Fetches the commit if it is not in the local repository."""
+    if _has_commit(submodule, commit):
+        return
+
+    # The remote has a different name if clone.defaultRemoteName is set.
+    remotes = [remote.name for remote in submodule.remotes]
+    remote = remotes[0] if remotes and "origin" not in remotes else "origin"
+
+    submodule.git.fetch(remote)
+    # Not all servers allow a fetch by commit, so use it only for a commit that is not on a branch.
+    if not _has_commit(submodule, commit):
+        submodule.git.fetch(remote, commit)
+
+
+def _restore_files(submodule: Repo, commit: str, force: bool = False) -> None:
+    """Checks out the recorded commit. Does not overwrite local files, unless force is set."""
+    directory = submodule.working_tree_dir
+    try:
+        submodule.git.checkout("--detach", "--force" if force else "--no-overwrite-ignore", commit)
+    except GitCommandError:
+        # An interrupted checkout can leave files, and Git cannot tell them from local files.
+        logger.error(
+            f"Failed to restore the files of {directory}. If an interrupted setup left files there, run this command, "
+            f'and then run setup again: git -C "{directory}" checkout --force --detach {commit}\n'
+            "The command overwrites local files that are also in the commit."
+        )
+        raise
+    logger.warning(f"Restored the files of {directory}, which an earlier failure left incomplete.")
+
+
+def complete_submodule_checkouts(
+    abs_file_system_path: os.PathLike,
+    paths: Optional[list[str]] = None,
+    recursive: bool = True,
+    sync: bool = False,
+    force: bool = False,
+    ignore_unavailable: bool = False,
+    _is_current: bool = True,
+) -> list[Exception]:
+    """Checks out the files of submodules that were cloned but never checked out.
+
+    One failed clone can leave the other submodules in this state. Local files are not overwritten, unless force is set.
+
+    Args:
+        abs_file_system_path (os.PathLike): repo directory
+        paths (list[str] | None): submodules to examine. If not set, examine all submodules.
+        recursive (bool): if nested submodules are also examined, and registered after a checkout
+        sync (bool): if the URL of an incomplete submodule is first updated from .gitmodules. This does not apply to
+            nested submodules.
+        force (bool): if local files in an incomplete submodule can be overwritten
+        ignore_unavailable (bool): if an unavailable commit of a nested submodule is not an error when its parent is not
+            at the recorded commit. An update of the parent can select a different commit, so examine the submodules
+            again after the update.
+        _is_current (bool): if this repo and its parents are at their recorded commits. Only for nested submodules.
+
+    Returns:
+        (list[Exception]): the error for each submodule that is still incomplete
+    """
+    try:
+        with Repo(abs_file_system_path) as repo:
+            commits = _submodule_commits(repo, paths)
+    except (GitCommandError, InvalidGitRepositoryError, NoSuchPathError) as e:
+        return [e]
+
+    errors = []
+    for path, commit in commits.items():
+        submodule_path = Path(abs_file_system_path, path)
+        if not (submodule_path / ".git").exists():
+            continue
+
+        try:
+            with Repo(submodule_path) as submodule:
+                # Git creates the index during the first checkout.
+                if not Path(submodule.git_dir, "index").exists():
+                    if sync:
+                        with Repo(abs_file_system_path) as repo:
+                            repo.git.submodule("sync", "--", path)
+                    try:
+                        _fetch_commit(submodule, commit)
+                    except GitCommandError:
+                        if _is_current:
+                            raise
+                        message = (
+                            f"Commit {commit} of {submodule_path} is not available. "
+                            f"{abs_file_system_path} selects this commit, but is not at its own recorded commit."
+                        )
+                        if not ignore_unavailable:
+                            logger.error(
+                                f"{message} To update it, run setup again with --force. This deletes local changes."
+                            )
+                            raise
+                        logger.warning(message)
+                        continue
+                    _restore_files(submodule, commit, force)
+                    if recursive:
+                        # Record that the nested submodules were requested, so that a later run can clone them.
+                        submodule.git.submodule("init")
+
+                is_current = _is_current and recursive and submodule.git.rev_parse("HEAD") == commit
+
+            if recursive:
+                errors += complete_submodule_checkouts(
+                    submodule_path, force=force, ignore_unavailable=ignore_unavailable, _is_current=is_current
+                )
+        except (GitCommandError, InvalidGitRepositoryError, NoSuchPathError) as e:
+            errors.append(e)
+
+    return errors
+
+
+def _update_submodules(
+    repo: Repo,
+    recursive: bool,
+    paths: Optional[list[str]] = None,
+    reference: Optional[os.PathLike] = None,
+    force: bool = False,
+) -> None:
+    """Runs git submodule update --init. Raises an error if local files block the checkout of a submodule.
+
+    If force is set, local files in a submodule that was never checked out are overwritten.
+    """
+    params = ["update", "--init"]
+    if recursive:
+        params.append("--recursive")
+    if reference:
+        params += ["--reference", Path(reference).as_posix()]
+    if paths:
+        params += ["--", *paths]
+
+    # Complete earlier checkouts first. Git reports success without checking out missing files if HEAD is already
+    # at the correct commit. If it is not, Git can overwrite ignored local files, so do not update a blocked path.
+    def complete_checkouts() -> list[Exception]:
+        return complete_submodule_checkouts(
+            repo.working_tree_dir, paths, recursive, force=force, ignore_unavailable=True
+        )
+
+    errors = complete_checkouts()
+    if errors:
+        raise errors[0]
+
+    logger.debug(f"Updating submodules {params}")
+    try:
+        repo.git.submodule(*params)
+    except GitCommandError:
+        for e in complete_checkouts():
+            logger.warning(f"Failed to complete a submodule checkout: {e}")
+        raise
+
+    # The update can move a parent to a commit that selects the current HEAD of an incomplete nested submodule.
+    errors = complete_checkouts()
+    if errors:
+        raise errors[0]
+
+
+def _active_submodules(repo: Repo) -> list[tuple[str, bool]]:
+    """Returns the path of each active submodule, and if git submodule update clones the submodule when it is missing.
+
+    Git clones a submodule that is registered in the Git configuration, unless its update setting is none.
+
+    This uses the same order as Git: submodule.<name>.active, then submodule.active, then submodule.<name>.url.
+    """
+    config = {}
+    for entry in repo.git.config("--null", "--list").split("\0"):
+        key, _, value = entry.partition("\n")
+        config.setdefault(key, []).append(value)
+
+    pathspecs = config.get("submodule.active")
+    matching_paths = repo.git.ls_files("-z", "--", *pathspecs).split("\0") if pathspecs else []
+
+    submodules = []
+    for submodule in repo.submodules:
+        active_key = f"submodule.{submodule.name}.active"
+        registered = f"submodule.{submodule.name}.url" in config
+
+        if active_key in config:
+            active = repo.git.config("--bool", "--get", active_key) == "true"
+        elif pathspecs:
+            active = submodule.path in matching_paths
+        else:
+            active = registered
+
+        if active:
+            update = config.get(f"submodule.{submodule.name}.update", [""])[-1]
+            submodules.append((submodule.path, registered and update != "none"))
+
+    return submodules
+
+
+def _raise_if_not_empty(directory: Path) -> None:
+    """Raises an error if the directory of a missing submodule contains local files, because Git can overwrite them."""
+    if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+        error = f"Submodule {directory} is not cloned, but its directory contains local files. Move or remove them."
+        logger.critical(error)
+        raise Exception(error)
+
+
+def _recover_missing_submodules(repo: Repo, reference: Optional[os.PathLike] = None) -> None:
+    """Clones submodules that are registered and active in Git, but missing, usually after a failed update.
+
+    Other submodules were not requested, or were excluded by the user, so they do not change.
+    """
+    cloned = []
+    missing = []
+
+    # Do not use inactive submodules, because update --init activates each submodule that it gets as a path.
+    for path, can_clone in _active_submodules(repo):
+        directory = Path(repo.working_tree_dir, path)
+        if (directory / ".git").exists():
+            cloned.append(directory)
+        elif can_clone:
+            _raise_if_not_empty(directory)
+            missing.append(path)
+
+    if missing:
+        logger.warning(f"Cloning missing submodules of {repo.working_tree_dir}: {missing}")
+        _update_submodules(repo, recursive=True, paths=missing, reference=reference)
+
+    for directory in cloned:
+        with Repo(directory) as submodule:
+            _recover_missing_submodules(submodule, reference=reference)
+
+
+def updates_nested_submodules(submodule: object) -> bool:
+    """Returns if all nested submodules are updated. A configuration file selects its own nested submodules."""
+    return bool(submodule.recursive and not submodule.configuration_file)
+
+
 def submodule_resolve(
-    abs_file_system_path: os.PathLike, submodule: object, omnicache_path: Optional[os.PathLike] = None
+    abs_file_system_path: os.PathLike,
+    submodule: object,
+    omnicache_path: Optional[os.PathLike] = None,
+    force: bool = False,
 ) -> None:
     """Resolves a submodule to the specified branch and commit in .gitmodules.
 
@@ -596,6 +858,7 @@ def submodule_resolve(
         submodule (class RequiredSubmodule): object containing attributes: path (relative) and
             recursive and configuration_file
         omnicache_path (PathLike | None): absolute path to the omnicache, if used
+        force (bool): if local files in a submodule that was never checked out can be overwritten
 
     Raises:
         (GitCommandError): The command is invalid
@@ -606,21 +869,23 @@ def submodule_resolve(
         logger.debug(f"Syncing {submodule.path}")
         repo.git.submodule("sync", "--", submodule.path)
 
-        params = ["update", "--init"]
-        if submodule.recursive and not submodule.configuration_file:
-            params.append("--recursive")
         if omnicache_path:
             # Git runs in a different working directory for each nested repository.
             omnicache_path = os.path.abspath(omnicache_path)
-            params.append("--reference")
-            params.append(omnicache_path)
-        params.append(submodule.path)
-        logger.debug(f"Updating {submodule.path} {params}")
-        repo.git.submodule(*params)
+        _update_submodules(
+            repo,
+            recursive=updates_nested_submodules(submodule),
+            paths=[submodule.path],
+            reference=omnicache_path,
+            force=force,
+        )
 
         if submodule.configuration_file:
             process_submodules_from_ci_file(
-                Path(abs_file_system_path, submodule.path), submodule.configuration_file, omnicache_path=omnicache_path
+                Path(abs_file_system_path, submodule.path),
+                submodule.configuration_file,
+                omnicache_path=omnicache_path,
+                force=force,
             )
 
     with Repo(Path(abs_file_system_path, submodule.path)) as _:

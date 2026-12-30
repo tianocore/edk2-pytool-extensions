@@ -26,9 +26,11 @@ from edk2toolext.environment.repo_resolver import (
     GitCommandError,
     InvalidGitRepositoryError,
     clean,
+    complete_submodule_checkouts,
     repo_details,
     submodule_clean,
     submodule_resolve,
+    updates_nested_submodules,
 )
 from edk2toolext.invocables.edk2_multipkg_aware_invocable import (
     Edk2MultiPkgAwareInvocable,
@@ -121,6 +123,12 @@ class Edk2PlatformSetup(Edk2MultiPkgAwareInvocable):
         """Returns the filename (SETUPLOG) of where the logs for the Edk2CiBuild invocable are stored in."""
         return "SETUPLOG"
 
+    def _log_resolve_error(self, paths: str, error: Exception) -> None:
+        """Logs why the submodules could not be resolved."""
+        logging.error(f"Error when trying to resolve {paths}")
+        # The text of this exception is only the path.
+        logging.error(f"Invalid Git Repository at {error}" if isinstance(error, InvalidGitRepositoryError) else error)
+
     def Go(self) -> int:
         """Executes the core functionality of the Edk2PlatformSetup invocable."""
         full_start_time = timeit.default_timer()
@@ -177,6 +185,21 @@ class Edk2PlatformSetup(Edk2MultiPkgAwareInvocable):
         # Resolve all of the submodules to the specifed branch and commit. i.e. sync, then update
         for submodule in required_submodules:
             edk2_logging.log_progress(f"## Resolving Git Submodule: {submodule.path}")
+
+            # Files that are missing after an earlier failure must not look like local changes.
+            # With --force, a dirty submodule is also updated, which can correct a nested commit that is not available.
+            errors = complete_submodule_checkouts(
+                workspace_path,
+                [submodule.path],
+                recursive=updates_nested_submodules(submodule),
+                sync=True,
+                force=self.force_it,
+                ignore_unavailable=self.force_it,
+            )
+            if errors:
+                self._log_resolve_error(submodule.path, errors[0])
+                return -1
+
             submodule_details = repo_details(os.path.join(workspace_path, submodule.path))
 
             # Don't update a dirty submodule unless we are forcing.
@@ -187,7 +210,7 @@ class Edk2PlatformSetup(Edk2MultiPkgAwareInvocable):
                 continue
             try:
                 # Sync, then Update & Init the submodule
-                submodule_resolve(workspace_path, submodule, omnicache_path=self.omnicache_path)
+                submodule_resolve(workspace_path, submodule, omnicache_path=self.omnicache_path, force=self.force_it)
                 edk2_logging.log_progress("## Done.\n")
             except InvalidGitRepositoryError:
                 logging.error(f"Error when trying to resolve {submodule.path}")
