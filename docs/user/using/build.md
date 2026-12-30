@@ -48,6 +48,17 @@ specified by your platform.
 stuart_setup -c path/to/SettingsFile.py
 ```
 
+By default, submodules are resolved one at a time. To clone them in parallel, use
+`--jobs` to set the maximum number of parallel clones:
+
+```cmd
+stuart_setup -c path/to/SettingsFile.py --jobs 4
+```
+
+With `--jobs`, the full list of required submodules is read before any submodule is
+cloned. Do not use `--jobs` if a settings file reads the files of one submodule to
+select another submodule.
+
 If an earlier setup failed or was interrupted, stuart_setup restores the missing files
 of submodules that were already cloned. It does not overwrite local files. If a local
 file blocks a submodule, setup reports an error. Move or remove the file, and run

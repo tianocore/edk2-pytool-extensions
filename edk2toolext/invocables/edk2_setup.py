@@ -35,6 +35,7 @@ from edk2toolext.environment.repo_resolver import (
 from edk2toolext.invocables.edk2_multipkg_aware_invocable import (
     Edk2MultiPkgAwareInvocable,
     MultiPkgAwareSettingsInterface,
+    positive_int,
 )
 
 
@@ -94,12 +95,21 @@ class Edk2PlatformSetup(Edk2MultiPkgAwareInvocable):
         parserObj.add_argument(
             "--omnicache", "--OMNICACHE", "--Omnicache", dest="omnicache_path", default=os.environ.get("OMNICACHE_PATH")
         )
+        parserObj.add_argument(
+            "--jobs",
+            dest="jobs",
+            type=positive_int,
+            default=None,
+            metavar="N",
+            help="Clone up to N submodules in parallel. By default, submodules are resolved one at a time.",
+        )
 
         super().AddCommandLineOptions(parserObj)
 
     def RetrieveCommandLineOptions(self, args: argparse.Namespace) -> None:
         """Retrieve command line options from the argparser."""
         self.force_it = args.force
+        self.jobs = args.jobs
         self.omnicache_path = args.omnicache_path
         if (self.omnicache_path is not None) and (not os.path.exists(self.omnicache_path)):
             logging.warning(f"Omnicache path set to invalid path: {args.omnicache_path}")
@@ -128,6 +138,19 @@ class Edk2PlatformSetup(Edk2MultiPkgAwareInvocable):
         logging.error(f"Error when trying to resolve {paths}")
         # The text of this exception is only the path.
         logging.error(f"Invalid Git Repository at {error}" if isinstance(error, InvalidGitRepositoryError) else error)
+
+    def _resolve_submodules(self, workspace_path: str, submodules: list[RequiredSubmodule]) -> bool:
+        """Syncs, then updates and inits the submodules. Returns if it was successful."""
+        paths = ", ".join(submodule.path for submodule in submodules)
+        try:
+            submodule_resolve(
+                workspace_path, submodules, omnicache_path=self.omnicache_path, jobs=self.jobs, force=self.force_it
+            )
+            edk2_logging.log_progress("## Done.\n")
+            return True
+        except (GitCommandError, InvalidGitRepositoryError) as e:
+            self._log_resolve_error(paths, e)
+            return False
 
     def Go(self) -> int:
         """Executes the core functionality of the Edk2PlatformSetup invocable."""
@@ -183,6 +206,7 @@ class Edk2PlatformSetup(Edk2MultiPkgAwareInvocable):
                     return -1
 
         # Resolve all of the submodules to the specifed branch and commit. i.e. sync, then update
+        batch = []
         for submodule in required_submodules:
             edk2_logging.log_progress(f"## Resolving Git Submodule: {submodule.path}")
 
@@ -208,18 +232,15 @@ class Edk2PlatformSetup(Edk2MultiPkgAwareInvocable):
                 logging.info("-- Skipping fetch!")
                 logging.log(edk2_logging.get_progress_level(), "Done.\n")
                 continue
-            try:
-                # Sync, then Update & Init the submodule
-                submodule_resolve(workspace_path, submodule, omnicache_path=self.omnicache_path, force=self.force_it)
-                edk2_logging.log_progress("## Done.\n")
-            except InvalidGitRepositoryError:
-                logging.error(f"Error when trying to resolve {submodule.path}")
-                logging.error(f"Invalid Git Repository at {submodule.path}")
+
+            # Git only clones submodules in parallel when they are resolved together.
+            if self.jobs is not None:
+                batch.append(submodule)
+            elif not self._resolve_submodules(workspace_path, [submodule]):
                 return -1
-            except GitCommandError as e:
-                logging.error(f"Error when trying to resolve {submodule.path}")
-                logging.error(e)
-                return -1
+
+        if batch and not self._resolve_submodules(workspace_path, batch):
+            return -1
 
         edk2_logging.perf_measurement("Complete Setup", timeit.default_timer() - full_start_time)
 

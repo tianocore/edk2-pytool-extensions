@@ -42,6 +42,17 @@ required to perform all CI tasks.
 stuart_ci_setup -c path/to/CISettingsFile.py
 ```
 
+By default, submodules are resolved one at a time. To clone them in parallel, use
+`--jobs` to set the maximum number of parallel clones:
+
+```cmd
+stuart_ci_setup -c path/to/CISettingsFile.py --jobs 4
+```
+
+With `--jobs`, the full list of submodules in a `Recurse.CIFile` settings file is read
+before any submodule is cloned. Do not use `--jobs` if that file reads the files of one
+submodule to select another submodule.
+
 If an earlier setup of a dependency with `Recurse` set to `True` failed, the next setup
 clones the submodules that are still missing, also without `--update-git`. Submodules
 that were never requested, or that are not active in Git, are not cloned. If the

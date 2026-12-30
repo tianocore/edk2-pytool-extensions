@@ -597,7 +597,128 @@ def ci_clone(git_workspace: pathlib.Path) -> pathlib.Path:
     return root / "clone"
 
 
-def test_submodule_checkout_conflict_is_reported(ci_clone: pathlib.Path, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("jobs", [None, 2])
+def test_process_submodules_from_ci_file_jobs(ci_clone: pathlib.Path, jobs: Optional[int]) -> None:
+    """Submodules are resolved together only when jobs is set, with the same result."""
+    with patch.object(repo_resolver, "submodule_resolve", wraps=repo_resolver.submodule_resolve) as resolve:
+        repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py", jobs=jobs)
+
+    assert resolve.call_count == (3 if jobs is None else 1)
+    for name in ["non_recursive", "recursive", "non_recursive_peer"]:
+        assert (ci_clone / name / "file.txt").read_text() == name
+    for nested_name in ["nested", "nested_peer"]:
+        assert (ci_clone / "recursive" / nested_name / "child.txt").read_text() == nested_name
+        for name in ["non_recursive", "non_recursive_peer"]:
+            assert not (ci_clone / name / nested_name / "child.txt").exists()
+
+
+@pytest.mark.parametrize("jobs", [None, 2])
+@pytest.mark.parametrize("recurse", [True, {"CIFile": "CISettings.py"}])
+def test_resolve_all_passes_jobs_to_git(
+    ci_clone: pathlib.Path, monkeypatch: pytest.MonkeyPatch, recurse: object, jobs: Optional[int]
+) -> None:
+    """The job count reaches Git for both types of recursion, and is absent by default."""
+    root = ci_clone.parent
+    with repo_resolver.Repo(root / "parent") as parent:
+        commit = parent.head.commit.hexsha
+    dependency = {"Url": (root / "parent").as_posix(), "Path": "dependency", "Commit": commit, "Recurse": recurse}
+    trace = root / "trace.txt"
+    monkeypatch.setenv("GIT_TRACE", str(trace))
+
+    repo_resolver.resolve_all(root / "workspace", [dependency], jobs=jobs)
+
+    assert (root / "workspace" / "dependency" / "recursive" / "nested" / "child.txt").read_text() == "nested"
+    assert ("--jobs 2" in trace.read_text()) == (jobs is not None)
+
+
+def test_submodule_resolve_list_with_configuration_file(ci_clone: pathlib.Path) -> None:
+    """All submodules are cloned together, but a configuration file selects its own nested submodules."""
+    submodules = [
+        SimpleNamespace(path="non_recursive", recursive=True, configuration_file="CISettings.py"),
+        SimpleNamespace(path="recursive", recursive=True, configuration_file=None),
+    ]
+    with (
+        patch.object(repo_resolver, "process_submodules_from_ci_file") as process,
+        patch.object(repo_resolver, "_update_submodules", wraps=repo_resolver._update_submodules) as update,
+    ):
+        repo_resolver.submodule_resolve(ci_clone, submodules, jobs=2)
+
+    assert [(call.kwargs["recursive"], call.kwargs["paths"]) for call in update.call_args_list] == [
+        (False, ["non_recursive", "recursive"]),
+        (True, ["recursive"]),
+    ]
+    process.assert_called_once_with(
+        ci_clone / "non_recursive", "CISettings.py", omnicache_path=None, jobs=2, force=False
+    )
+    assert (ci_clone / "non_recursive" / "file.txt").exists()
+    assert not (ci_clone / "non_recursive" / "nested" / "child.txt").exists()
+    assert (ci_clone / "recursive" / "nested" / "child.txt").exists()
+
+
+def test_process_submodules_from_ci_file_batch_failure(ci_clone: pathlib.Path) -> None:
+    """Individual retries resolve available submodules and preserve local Git settings."""
+    RemoveTree(str(ci_clone.parent / "non_recursive"))
+
+    with repo_resolver.Repo(ci_clone) as repo:
+        repo.git.submodule("init", "--", "non_recursive_peer")
+        repo.git.config("submodule.non_recursive_peer.ignore", "dirty")
+        repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py", jobs=2)
+        assert repo.git.config("--get", "submodule.non_recursive_peer.ignore") == "dirty"
+
+    assert not (ci_clone / "non_recursive" / "file.txt").exists()
+    for name in ["recursive", "non_recursive_peer"]:
+        assert (ci_clone / name / "file.txt").read_text() == name
+
+
+@pytest.mark.parametrize("unavailable", ["recursive", "non_recursive_peer"])
+def test_process_submodules_from_ci_file_preserves_local_files(ci_clone: pathlib.Path, unavailable: str) -> None:
+    """A failure in the same or a later batch must not delete local files added after submodule deinit."""
+    RemoveTree(str(ci_clone.parent / unavailable))
+
+    with repo_resolver.Repo(ci_clone) as repo:
+        repo.git.submodule("update", "--init", "--", "non_recursive")
+        repo.git.submodule("deinit", "--", "non_recursive")
+    local_file = ci_clone / "non_recursive" / "local.txt"
+    local_file.write_text("local data")
+
+    repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py", jobs=2)
+
+    assert local_file.read_text() == "local data"
+    assert (ci_clone / "non_recursive" / "file.txt").read_text() == "non_recursive"
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_process_submodules_from_ci_file_completes_nested_checkouts(
+    ci_clone: pathlib.Path, monkeypatch: pytest.MonkeyPatch, initialized: bool
+) -> None:
+    """A retry after a temporary clone failure must not leave another nested submodule empty."""
+    if initialized:
+        with repo_resolver.Repo(ci_clone) as repo:
+            repo.git.submodule("update", "--init", "--", "recursive")
+
+    nested = ci_clone.parent / "nested"
+    unavailable = nested.rename(ci_clone.parent / "unavailable")
+    submodule_resolve = repo_resolver.submodule_resolve
+
+    def resolve_and_restore(*args: object, **kwargs: object) -> None:
+        try:
+            submodule_resolve(*args, **kwargs)
+        finally:
+            if unavailable.exists():
+                unavailable.rename(nested)
+
+    monkeypatch.setattr(repo_resolver, "submodule_resolve", resolve_and_restore)
+    repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py", jobs=2)
+
+    assert not unavailable.exists()
+    for name in ["nested", "nested_peer"]:
+        assert (ci_clone / "recursive" / name / "child.txt").read_text() == name
+
+
+@pytest.mark.parametrize("jobs", [None, 2])
+def test_submodule_checkout_conflict_is_reported(
+    ci_clone: pathlib.Path, caplog: pytest.LogCaptureFixture, jobs: Optional[int]
+) -> None:
     """A local file that blocks checkout is preserved, and its submodule is not reported as resolved."""
     RemoveTree(str(ci_clone.parent / "non_recursive_peer"))
     with repo_resolver.Repo(ci_clone) as repo:
@@ -609,7 +730,7 @@ def test_submodule_checkout_conflict_is_reported(ci_clone: pathlib.Path, caplog:
         with pytest.raises(repo_resolver.GitCommandError):
             repo.git.submodule("update", "--init", "--", "non_recursive", "non_recursive_peer")
 
-    repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py")
+    repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py", jobs=jobs)
 
     assert "Error when trying to resolve non_recursive" in [record.getMessage() for record in caplog.records]
     assert local_file.read_text() == "local data"
@@ -617,17 +738,18 @@ def test_submodule_checkout_conflict_is_reported(ci_clone: pathlib.Path, caplog:
 
     submodule = SimpleNamespace(path="non_recursive", recursive=False, configuration_file=None)
     with pytest.raises(repo_resolver.GitCommandError):
-        repo_resolver.submodule_resolve(ci_clone, submodule)
+        repo_resolver.submodule_resolve(ci_clone, submodule, jobs=jobs)
 
     # The submodule resolves normally after the user moves the file.
     local_file.unlink()
-    repo_resolver.submodule_resolve(ci_clone, submodule)
+    repo_resolver.submodule_resolve(ci_clone, submodule, jobs=jobs)
     assert local_file.read_text() == "non_recursive"
 
 
+@pytest.mark.parametrize("jobs", [None, 3])
 @pytest.mark.parametrize("unavailable", ["non_recursive", "nested"])
 def test_resolve_completes_recursive_clone(
-    ci_clone: pathlib.Path, monkeypatch: pytest.MonkeyPatch, unavailable: str
+    ci_clone: pathlib.Path, monkeypatch: pytest.MonkeyPatch, unavailable: str, jobs: Optional[int]
 ) -> None:
     """A temporary failure during a recursive clone must not leave other submodules without files."""
     root = ci_clone.parent
@@ -644,12 +766,28 @@ def test_resolve_completes_recursive_clone(
         return result
 
     monkeypatch.setattr(repo_resolver, "clone_repo", clone_and_restore)
-    repo_resolver.resolve(root / "dependency", dependency)
+    repo_resolver.resolve(root / "dependency", dependency, jobs=jobs)
 
     for name in ["non_recursive", "recursive", "non_recursive_peer"]:
         assert (root / "dependency" / name / "file.txt").read_text() == name
         for nested_name in ["nested", "nested_peer"]:
             assert (root / "dependency" / name / nested_name / "child.txt").read_text() == nested_name
+
+
+def test_process_submodules_from_ci_file_is_lazy_by_default(ci_clone: pathlib.Path) -> None:
+    """Settings can use the files of one submodule to select the next submodule."""
+    with (ci_clone / "CISettings.py").open("a") as f:
+        f.write(
+            "    def GetRequiredSubmodules(self):\n"
+            "        yield RequiredSubmodule('non_recursive', False)\n"
+            "        with open(os.path.join(self.GetWorkspaceRoot(), 'non_recursive', 'file.txt')) as manifest:\n"
+            "            yield RequiredSubmodule(manifest.read() + '_peer', False)\n"
+        )
+
+    repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py")
+
+    for name in ["non_recursive", "non_recursive_peer"]:
+        assert (ci_clone / name / "file.txt").read_text() == name
 
 
 def test_failed_update_checks_out_recorded_commit(ci_clone: pathlib.Path) -> None:
@@ -665,7 +803,7 @@ def test_failed_update_checks_out_recorded_commit(ci_clone: pathlib.Path) -> Non
         patch.object(repo_resolver.logger, "warning") as warning,
         pytest.raises(repo_resolver.GitCommandError),
     ):
-        repo_resolver.submodule_resolve(ci_clone, submodule)
+        repo_resolver.submodule_resolve(ci_clone, submodule, jobs=2)
 
     assert (ci_clone / "recursive" / "nested_peer" / "child.txt").read_text() == "nested_peer"
     assert not repo_resolver.repo_details(ci_clone / "recursive")["Dirty"]
@@ -765,18 +903,22 @@ def test_blocked_checkout_reports_recovery_command(ci_clone: pathlib.Path) -> No
     assert not repo_resolver.repo_details(ci_clone)["Dirty"]
 
 
-def test_process_submodules_from_ci_file_force(ci_clone: pathlib.Path) -> None:
+@pytest.mark.parametrize("jobs", [None, 2])
+def test_process_submodules_from_ci_file_force(ci_clone: pathlib.Path, jobs: Optional[int]) -> None:
     """With force, the files of an interrupted checkout are overwritten."""
     submodule_path = interrupt_checkout(ci_clone)
     submodule_path.mkdir(exist_ok=True)
     (submodule_path / "file.txt").write_text("partial")
 
-    repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py", force=True)
+    repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py", jobs=jobs, force=True)
 
     assert (submodule_path / "file.txt").read_text() == "non_recursive"
 
 
-def test_blocked_submodule_is_not_updated(ci_clone: pathlib.Path, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("jobs", [None, 2])
+def test_blocked_submodule_is_not_updated(
+    ci_clone: pathlib.Path, caplog: pytest.LogCaptureFixture, jobs: Optional[int]
+) -> None:
     """Git must not overwrite an ignored local file when HEAD is not at the recorded commit."""
     root = ci_clone.parent
     with repo_resolver.Repo(root / "non_recursive") as source:
@@ -798,10 +940,10 @@ def test_blocked_submodule_is_not_updated(ci_clone: pathlib.Path, caplog: pytest
 
     submodule = SimpleNamespace(path="non_recursive", recursive=False, configuration_file=None)
     with pytest.raises(repo_resolver.GitCommandError):
-        repo_resolver.submodule_resolve(ci_clone, submodule)
+        repo_resolver.submodule_resolve(ci_clone, submodule, jobs=jobs)
     assert local_file.read_text() == "local data"
 
-    repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py")
+    repo_resolver.process_submodules_from_ci_file(ci_clone, "CISettings.py", jobs=jobs)
     assert "Error when trying to resolve non_recursive" in [record.getMessage() for record in caplog.records]
     assert local_file.read_text() == "local data"
     for name in ["recursive", "non_recursive_peer"]:
@@ -825,13 +967,13 @@ def test_resolve_retry_after_failed_recursive_update(
     hidden = (root / "non_recursive").rename(root / "hidden")
 
     with pytest.raises(repo_resolver.GitCommandError, match="clone of .*non_recursive"):
-        repo_resolver.resolve(workspace, dependency)
+        repo_resolver.resolve(workspace, dependency, jobs=2)
 
     assert (workspace / "non_recursive_peer" / "file.txt").read_text() == "non_recursive_peer"
     assert not repo_resolver.repo_details(workspace)["Dirty"]
 
     hidden.rename(root / "non_recursive")
-    repo_resolver.resolve(workspace, dependency, update_ok=update_ok)
+    repo_resolver.resolve(workspace, dependency, update_ok=update_ok, jobs=2)
 
     for name in ["non_recursive", "recursive", "non_recursive_peer"]:
         assert (workspace / name / "file.txt").read_text() == name

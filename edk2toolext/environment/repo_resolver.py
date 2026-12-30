@@ -35,7 +35,12 @@ MIN_GIT_VERSION = "2.11.0"
 
 
 def resolve(
-    file_system_path: os.PathLike, dependency: dict, force: bool = False, ignore: bool = False, update_ok: bool = False
+    file_system_path: os.PathLike,
+    dependency: dict,
+    force: bool = False,
+    ignore: bool = False,
+    update_ok: bool = False,
+    jobs: Optional[int] = None,
 ) -> None:
     """Resolves a particular repo.
 
@@ -45,6 +50,7 @@ def resolve(
         force (bool): If it is OK to update the commit or branch
         ignore (bool): If it is OK to ignore errors or not.
         update_ok (bool): If it is OK to update the commit or branch
+        jobs (int | None): number of submodules to clone in parallel, if set
 
     Raises:
         (Exception): An error resolving a repo and ignore=False
@@ -69,16 +75,16 @@ def resolve(
     ##########################################################################
     if not details["Path"].is_dir():
         logger.info(f"Cloning at {git_path}")
-        clone_repo(git_path, dependency)
-        checkout(git_path, dependency, True, False)
+        clone_repo(git_path, dependency, jobs=jobs)
+        checkout(git_path, dependency, True, False, jobs=jobs)
         return
 
     ##########################################################################
     # 2. The directory is empty, we can clone and checkout.                  #
     ##########################################################################
     if not any(details["Path"].iterdir()):
-        clone_repo(git_path, dependency)
-        checkout(git_path, dependency, True, False)
+        clone_repo(git_path, dependency, jobs=jobs)
+        checkout(git_path, dependency, True, False, jobs=jobs)
         return
 
     ##########################################################################
@@ -89,8 +95,8 @@ def resolve(
         if force:
             clear_folder(git_path)
             logger.warning(f"Folder {git_path} is not a git repo and is being overwritten!")
-            clone_repo(git_path, dependency)
-            checkout(git_path, dependency, True, False)
+            clone_repo(git_path, dependency, jobs=jobs)
+            checkout(git_path, dependency, True, False, jobs=jobs)
             return
         else:
             if ignore:
@@ -110,8 +116,8 @@ def resolve(
         if force:
             clear_folder(git_path)
             logger.warning(f"Folder {git_path} is a git repo but is dirty and is being overwritten as requested!")
-            clone_repo(git_path, dependency)
-            checkout(git_path, dependency, True, False)
+            clone_repo(git_path, dependency, jobs=jobs)
+            checkout(git_path, dependency, True, False, jobs=jobs)
             return
         else:
             if ignore:
@@ -133,8 +139,8 @@ def resolve(
             logger.warning(
                 f"Folder {git_path} is a git repo but it is at a different repo and is being overwritten as requested!"
             )
-            clone_repo(git_path, dependency)
-            checkout(git_path, dependency, True, False)
+            clone_repo(git_path, dependency, jobs=jobs)
+            checkout(git_path, dependency, True, False, jobs=jobs)
             return
         else:
             if ignore:
@@ -157,7 +163,7 @@ def resolve(
     ##########################################################################
     # 6. The repo is normal, Perform a regular checkout.                     #
     ##########################################################################
-    checkout(git_path, dependency, update_ok, ignore, force)
+    checkout(git_path, dependency, update_ok, ignore, force, jobs=jobs)
     return
 
 
@@ -168,6 +174,7 @@ def resolve_all(
     ignore: bool = False,
     update_ok: bool = False,
     omnicache_dir: str = None,
+    jobs: Optional[int] = None,
 ) -> list[str]:
     """Resolves all repos.
 
@@ -178,6 +185,7 @@ def resolve_all(
         ignore (bool): If it is OK to ignore errors or not.
         update_ok (bool): If it is OK to update the commit or branch
         omnicache_dir (str): Omnicache path, if used
+        jobs (int | None): number of submodules to clone in parallel, if set
 
     Returns:
         (list[str]): list of paths to repos resolved
@@ -199,7 +207,7 @@ def resolve_all(
             dependency["ReferencePath"] = os.path.join(workspace_path, dependency["ReferencePath"])
         git_path = os.path.join(workspace_path, dep_path)
         repos.append(git_path)
-        resolve(git_path, dependency, force, ignore, update_ok)
+        resolve(git_path, dependency, force, ignore, update_ok, jobs=jobs)
 
     # print out the details- this is optional
     for dependency in dependencies:
@@ -308,6 +316,7 @@ def process_submodules_from_ci_file(
     abs_file_system_path: os.PathLike,
     ci_file: str,
     omnicache_path: Optional[os.PathLike] = None,
+    jobs: Optional[int] = None,
     force: bool = False,
 ) -> None:
     """Processes the submodules of the repo.
@@ -316,6 +325,7 @@ def process_submodules_from_ci_file(
         abs_file_system_path (os.PathLike): Directory toplevel repo cloned in.
         ci_file (str): str of path to the CI file relative to repo.
         omnicache_path (PathLike | None): Git reference for submodules selected by the CI file.
+        jobs (int | None): Number of submodules to clone in parallel. If not set, resolve them one at a time.
         force (bool): If local files in a submodule that was never checked out can be overwritten.
     """
     CISettingFile = Path(abs_file_system_path, ci_file)
@@ -329,9 +339,22 @@ def process_submodules_from_ci_file(
             workspace_path = Settings.Settings().GetWorkspaceRoot()
             submodule_list = Settings.Settings().GetRequiredSubmodules()
 
+            if jobs is not None:
+                # Only a batch needs the full list. Otherwise, settings can use the files of one submodule
+                # to select the next submodule.
+                submodule_list = list(submodule_list)
+                try:
+                    submodule_resolve(
+                        workspace_path, submodule_list, omnicache_path=omnicache_path, jobs=jobs, force=force
+                    )
+                    return
+                except (GitCommandError, InvalidGitRepositoryError, NoSuchPathError) as e:
+                    logging.warning("Failed to resolve the submodules together. Resolving them one at a time.")
+                    logging.warning(e)
+
             for submodule in submodule_list:
                 try:
-                    submodule_resolve(workspace_path, submodule, omnicache_path=omnicache_path, force=force)
+                    submodule_resolve(workspace_path, submodule, omnicache_path=omnicache_path, jobs=jobs, force=force)
                 except InvalidGitRepositoryError:
                     logging.error(f"Error when trying to resolve {submodule.path}")
                     logging.error(f"Invalid Git Repository at {submodule.path}")
@@ -351,12 +374,13 @@ def process_submodules_from_ci_file(
         logging.error(f"Failed to find {CISettingFile.as_posix()} in the repo. Skipping submodule processing.")
 
 
-def clone_repo(abs_file_system_path: os.PathLike, DepObj: dict) -> tuple:
+def clone_repo(abs_file_system_path: os.PathLike, DepObj: dict, jobs: Optional[int] = None) -> tuple:
     """Clones the repo in the folder using the dependency object.
 
     Args:
         abs_file_system_path (os.PathLike): destination to clone
         DepObj (dict): dict containing Commit, Full, Branch, etc
+        jobs (int | None): number of submodules to clone in parallel, if set
 
     Returns:
         ((PathLike, Bool)): (destination, result)
@@ -388,7 +412,12 @@ def clone_repo(abs_file_system_path: os.PathLike, DepObj: dict) -> tuple:
         recurse = False
 
     # Used to generate clone params from flags
-    def _build_params_list(branch: str = None, shallow: str = None, reference: str = None, recurse: str = None) -> None:
+    def _build_params_list(
+        branch: Optional[str],
+        shallow: bool,
+        reference: Optional[Path] = None,
+        recurse: Optional[bool] = None,
+    ) -> list[str]:
         params = []
         if branch:
             shallow = True
@@ -402,8 +431,7 @@ def clone_repo(abs_file_system_path: os.PathLike, DepObj: dict) -> tuple:
             params.append(reference.as_posix())
         elif recurse:
             params.append("--recurse-submodules")
-
-        return params
+            params.extend(_job_args(jobs))
 
         return params
 
@@ -429,7 +457,7 @@ def clone_repo(abs_file_system_path: os.PathLike, DepObj: dict) -> tuple:
 
     # Repo cloned, perform submodule update if necessary
     if reference and recurse:
-        _update_submodules(repo, recursive=True, reference=reference)
+        _update_submodules(repo, recursive=True, reference=reference, jobs=jobs)
     repo.close()
     return (dest, True)
 
@@ -440,6 +468,7 @@ def checkout(
     update_ok: bool = False,
     ignore_dep_state_mismatch: bool = False,
     force: bool = False,
+    jobs: Optional[int] = None,
 ) -> None:
     """Checks out a commit or branch.
 
@@ -449,6 +478,7 @@ def checkout(
         update_ok (bool): If it is OK to update the commit or branch
         ignore_dep_state_mismatch (bool): Whether a mismatch will result in an exception or not.
         force (bool): If it is OK to update the commit or branch
+        jobs (int | None): number of submodules to clone in parallel, if set
 
     Raises:
         (Exception): dependency state mismatch if ignore_dep_state_mismatch = False
@@ -471,7 +501,7 @@ def checkout(
 
         def recover_missing_submodules() -> None:
             try:
-                _recover_missing_submodules(repo, reference=reference)
+                _recover_missing_submodules(repo, reference=reference, jobs=jobs)
             except Exception as e:
                 if not ignore_dep_state_mismatch:
                     raise
@@ -487,7 +517,7 @@ def checkout(
                     repo.git.fetch()
                     repo.git.checkout(commit)
                 if recurse:
-                    _update_submodules(repo, recursive=True, reference=reference)
+                    _update_submodules(repo, recursive=True, reference=reference, jobs=jobs)
             else:
                 head = details["Head"]
                 if commit in [head["HexSha"], head["HexShaShort"]]:
@@ -503,7 +533,7 @@ def checkout(
                     raise Exception(f"Dependency {dep['Path']} is not in sync with requested commit.  Fail.")
 
             if ci_file:
-                process_submodules_from_ci_file(abs_file_system_path, ci_file, omnicache_path=reference)
+                process_submodules_from_ci_file(abs_file_system_path, ci_file, omnicache_path=reference, jobs=jobs)
             return
 
         elif "Branch" in dep:
@@ -521,7 +551,7 @@ def checkout(
                     repo.git.fetch()
                     repo.git.checkout(branch)
                 if recurse:
-                    _update_submodules(repo, recursive=True, reference=reference)
+                    _update_submodules(repo, recursive=True, reference=reference, jobs=jobs)
             else:
                 if details["Branch"] == dep["Branch"]:
                     if recurse:
@@ -539,7 +569,7 @@ def checkout(
                     raise Exception(error)
 
             if ci_file:
-                process_submodules_from_ci_file(abs_file_system_path, ci_file, omnicache_path=reference)
+                process_submodules_from_ci_file(abs_file_system_path, ci_file, omnicache_path=reference, jobs=jobs)
             return
 
         else:
@@ -588,6 +618,11 @@ def submodule_clean(abs_file_system_path: os.PathLike, submodule: dict) -> None:
 
         if submodule_match.module_exists():
             clean(os.path.join(abs_file_system_path, submodule.path))
+
+
+def _job_args(jobs: Optional[int]) -> list[str]:
+    """Returns the Git arguments that set the number of parallel submodule clones."""
+    return [] if jobs is None else ["--jobs", str(jobs)]
 
 
 def _submodule_commits(repo: Repo, paths: Optional[list[str]] = None) -> dict[str, str]:
@@ -731,13 +766,14 @@ def _update_submodules(
     recursive: bool,
     paths: Optional[list[str]] = None,
     reference: Optional[os.PathLike] = None,
+    jobs: Optional[int] = None,
     force: bool = False,
 ) -> None:
     """Runs git submodule update --init. Raises an error if local files block the checkout of a submodule.
 
     If force is set, local files in a submodule that was never checked out are overwritten.
     """
-    params = ["update", "--init"]
+    params = ["update", "--init", *_job_args(jobs)]
     if recursive:
         params.append("--recursive")
     if reference:
@@ -812,7 +848,9 @@ def _raise_if_not_empty(directory: Path) -> None:
         raise Exception(error)
 
 
-def _recover_missing_submodules(repo: Repo, reference: Optional[os.PathLike] = None) -> None:
+def _recover_missing_submodules(
+    repo: Repo, reference: Optional[os.PathLike] = None, jobs: Optional[int] = None
+) -> None:
     """Clones submodules that are registered and active in Git, but missing, usually after a failed update.
 
     Other submodules were not requested, or were excluded by the user, so they do not change.
@@ -831,11 +869,11 @@ def _recover_missing_submodules(repo: Repo, reference: Optional[os.PathLike] = N
 
     if missing:
         logger.warning(f"Cloning missing submodules of {repo.working_tree_dir}: {missing}")
-        _update_submodules(repo, recursive=True, paths=missing, reference=reference)
+        _update_submodules(repo, recursive=True, paths=missing, reference=reference, jobs=jobs)
 
     for directory in cloned:
         with Repo(directory) as submodule:
-            _recover_missing_submodules(submodule, reference=reference)
+            _recover_missing_submodules(submodule, reference=reference, jobs=jobs)
 
 
 def updates_nested_submodules(submodule: object) -> bool:
@@ -847,17 +885,19 @@ def submodule_resolve(
     abs_file_system_path: os.PathLike,
     submodule: object,
     omnicache_path: Optional[os.PathLike] = None,
+    jobs: Optional[int] = None,
     force: bool = False,
 ) -> None:
-    """Resolves a submodule to the specified branch and commit in .gitmodules.
+    """Resolves one or more submodules to the specified branch and commit in .gitmodules.
 
-    On the submodule, first performs a submodule sync followed by a submodule update --init.
+    On the submodules, first performs a submodule sync followed by a submodule update --init.
 
     Args:
         abs_file_system_path (os.PathLike): repo directory
-        submodule (class RequiredSubmodule): object containing attributes: path (relative) and
-            recursive and configuration_file
+        submodule (RequiredSubmodule | list[RequiredSubmodule]): object containing attributes: path (relative) and
+            recursive and configuration_file. Submodules in a list are cloned in parallel if jobs is set.
         omnicache_path (PathLike | None): absolute path to the omnicache, if used
+        jobs (int | None): number of submodules to clone in parallel. If not set, Git selects the number.
         force (bool): if local files in a submodule that was never checked out can be overwritten
 
     Raises:
@@ -865,31 +905,43 @@ def submodule_resolve(
         (InvalidGitRepositoryError): The repo is in an invalid format
         (NoSuchPathError): The path does not exist
     """
+    submodules = submodule if isinstance(submodule, list) else [submodule]
+    if not submodules:
+        return
+
+    if omnicache_path:
+        # Git runs in a different working directory for each nested repository.
+        omnicache_path = os.path.abspath(omnicache_path)
+
+    all_paths = [entry.path for entry in submodules]
+    recursive_paths = [entry.path for entry in submodules if updates_nested_submodules(entry)]
+
     with Repo(abs_file_system_path) as repo:
-        logger.debug(f"Syncing {submodule.path}")
-        repo.git.submodule("sync", "--", submodule.path)
+        logger.debug(f"Syncing {all_paths}")
+        repo.git.submodule("sync", "--", *all_paths)
 
-        if omnicache_path:
-            # Git runs in a different working directory for each nested repository.
-            omnicache_path = os.path.abspath(omnicache_path)
-        _update_submodules(
-            repo,
-            recursive=updates_nested_submodules(submodule),
-            paths=[submodule.path],
-            reference=omnicache_path,
-            force=force,
-        )
+        # Git applies --recursive to every submodule in a command. If only some submodules need it, first clone all of
+        # them together, so that they are cloned in parallel, and then update the nested submodules.
+        if len(recursive_paths) < len(all_paths):
+            _update_submodules(repo, recursive=False, paths=all_paths, reference=omnicache_path, jobs=jobs, force=force)
+        if recursive_paths:
+            _update_submodules(
+                repo, recursive=True, paths=recursive_paths, reference=omnicache_path, jobs=jobs, force=force
+            )
 
-        if submodule.configuration_file:
+    for entry in submodules:
+        if entry.configuration_file:
             process_submodules_from_ci_file(
-                Path(abs_file_system_path, submodule.path),
-                submodule.configuration_file,
+                Path(abs_file_system_path, entry.path),
+                entry.configuration_file,
                 omnicache_path=omnicache_path,
+                jobs=jobs,
                 force=force,
             )
 
-    with Repo(Path(abs_file_system_path, submodule.path)) as _:
-        logger.debug(f"{submodule.path} is valid and resolved.")
+    for entry in submodules:
+        with Repo(Path(abs_file_system_path, entry.path)) as _:
+            logger.debug(f"{entry.path} is valid and resolved.")
 
 
 def git_retry(attempts: int, func: Callable, *args: str, **kwargs: dict[str, any]) -> any:

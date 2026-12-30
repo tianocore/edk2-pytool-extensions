@@ -10,6 +10,8 @@
 import logging
 import pathlib
 import sys
+from typing import Optional
+from unittest.mock import patch
 
 import git
 import pytest
@@ -388,6 +390,65 @@ def test_backslash_windows(tree: pathlib.Path) -> None:
     assert len(list(mu_submodule.iterdir())) > 0  # The MU submodule should not exist
 
 
+@pytest.mark.parametrize(
+    ("args", "jobs", "expected_batches"),
+    [([], None, [["Common/A"], ["Common/B"]]), (["--jobs", "3"], 3, [["Common/A", "Common/B"]])],
+)
+def test_setup_jobs(tmp_path: pathlib.Path, args: list[str], jobs: Optional[int], expected_batches: list) -> None:
+    """Tests that submodules are resolved together only when --jobs is used."""
+    with git.Repo.init(tmp_path) as repo:
+        repo.index.commit("Initial commit")
+    required = "RequiredSubmodule('Common/A', True), RequiredSubmodule('Common/B', True)"
+    build_file = write_build_file(tmp_path, MIN_BUILD_FILE.replace("RequiredSubmodule('Common/MU', True)", required))
+    sys.argv = ["stuart_setup", "-c", str(build_file), *args]
+
+    with patch.object(edk2_setup, "submodule_resolve") as resolve, pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert e.value.code == 0
+    assert [[submodule.path for submodule in call.args[1]] for call in resolve.call_args_list] == expected_batches
+    assert all(call.kwargs["jobs"] == jobs for call in resolve.call_args_list)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "four"])
+def test_setup_invalid_jobs(tmp_path: pathlib.Path, capsys: pytest.CaptureFixture, value: str) -> None:
+    """Tests that a job count that Git cannot use is rejected."""
+    build_file = write_build_file(tmp_path, EMPTY_BUILD_FILE)
+    sys.argv = ["stuart_setup", "-c", str(build_file), f"--jobs={value}"]
+
+    with pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert e.value.code == 2
+    assert "is not an integer greater than zero" in capsys.readouterr().err
+
+
+def test_setup_checks_each_submodule_before_resolving_it(tmp_path: pathlib.Path) -> None:
+    """Tests that each submodule is resolved before the next one is examined when --jobs is not used."""
+    with git.Repo.init(tmp_path) as repo:
+        repo.index.commit("Initial commit")
+    required = "RequiredSubmodule('Common/A', True), RequiredSubmodule('Common/B', True)"
+    build_file = write_build_file(tmp_path, MIN_BUILD_FILE.replace("RequiredSubmodule('Common/MU', True)", required))
+    sys.argv = ["stuart_setup", "-c", str(build_file)]
+    events = []
+    repo_details = edk2_setup.repo_details
+
+    def details(path: str) -> dict:
+        events.append(("check", pathlib.Path(path).name))
+        return repo_details(path)
+
+    def resolve(_: str, submodule: object, **__: object) -> None:
+        submodules = submodule if isinstance(submodule, list) else [submodule]
+        events.extend(("resolve", pathlib.Path(entry.path).name) for entry in submodules)
+
+    with patch.object(edk2_setup, "repo_details", details), patch.object(edk2_setup, "submodule_resolve", resolve):
+        with pytest.raises(SystemExit) as e:
+            edk2_setup.main()
+
+    assert e.value.code == 0
+    assert events[1:] == [("check", "A"), ("resolve", "A"), ("check", "B"), ("resolve", "B")]
+
+
 def test_setup_workspace_is_not_a_repo(tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture) -> None:
     """Tests that a workspace that is not a Git repository gives a clear error."""
     build_file = write_build_file(tmp_path, MIN_BUILD_FILE)
@@ -440,7 +501,7 @@ def test_setup_incomplete_checkout(
     if conflict:
         tracked_file.write_text("local data")
 
-    sys.argv = ["stuart_setup", "-c", str(build_file)]
+    sys.argv = ["stuart_setup", "-c", str(build_file), "--jobs", "2"]
     with pytest.raises(SystemExit) as e:
         edk2_setup.main()
 
@@ -555,3 +616,22 @@ def test_setup_ignores_excluded_nested_submodule(
     assert nested_file.exists() == conflict
     if conflict:
         assert nested_file.read_text() == "local data"
+
+
+@pytest.mark.parametrize("args", [[], ["--jobs", "2"]])
+def test_setup_reports_unavailable_submodule(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, args: list[str]
+) -> None:
+    """Tests that setup fails with a clear error if a submodule cannot be cloned."""
+    workspace = tmp_path / "clone"
+    source = create_incomplete_checkout(tmp_path, monkeypatch, "Common/MU")
+    git.Repo.clone_from(source.as_posix(), workspace).close()
+    (tmp_path / "mu").rename(tmp_path / "hidden")
+    build_file = write_build_file(workspace, MIN_BUILD_FILE)
+
+    sys.argv = ["stuart_setup", "-c", str(build_file), *args]
+    with pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert e.value.code != 0
+    assert "Error when trying to resolve Common/MU" in [record.getMessage() for record in caplog.records]
