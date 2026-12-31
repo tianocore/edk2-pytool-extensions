@@ -79,6 +79,12 @@ class ShellEnvironment(metaclass=Singleton):
 
         # Record the PATH elements of the current environment.
         path = self.active_environ.get("PATH", "")
+        if not path:
+            for key, value in self.active_environ.items():
+                if key.upper() == "PATH" and value:
+                    path = value
+                    break
+            
 
         # Filter removes empty elements.
         # List creates an actual list rather than a generator.
@@ -90,15 +96,15 @@ class ShellEnvironment(metaclass=Singleton):
         self.active_pypath = sys.path
 
         # Remove PATH and PYTHONPATH from environ copy to force use of active_path and active_pypath
-        self.active_environ.pop("PATH", None)
-        self.active_environ.pop("PYTHONPATH", None)
+        for key in [k for k in self.active_environ if k.upper() in ("PATH", "PYTHONPATH")]:
+            self.active_environ.pop(key, None)
 
     def export_environment(self) -> None:
         """Exports enviornment to the OS."""
         # Purge all keys that aren't in the export.
-        for key, value in os.environ.items():
-            if key not in self.active_environ:
-                os.environ.pop(key)
+        for key in list(os.environ.keys()):
+            if key not in self.active_environ or (key.upper() in ("PATH", "PYTHONPATH") and key not in ("PATH", "PYTHONPATH")):
+                os.environ.pop(key, None)
 
         # Export all internal keys.
         for key, value in self.active_environ.items():
