@@ -28,6 +28,30 @@ class TestShellEnvironmentAssumptions(unittest.TestCase):
         """ShellEnvironment singleton should be clearable for testing purposes."""
         # This is not currently achievable, and may never be achievable.
 
+    def test_path_case_variants_are_normalized(self) -> None:
+        """PATH/PYTHONPATH case variants should be normalized."""
+        shell_env = SE.ShellEnvironment()
+        original_path = os.environ.get("PATH", "")
+        original_pythonpath = os.environ.get("PYTHONPATH")
+        try:
+            for key in [k for k in os.environ if k.upper() in ("PATH", "PYTHONPATH")]:
+                os.environ.pop(key, None)
+            os.environ["Path"] = "variant_path"
+            os.environ["PythonPath"] = "variant_pythonpath"
+            shell_env.import_environment()
+            self.assertEqual(shell_env.active_path, ["variant_path"])
+            shell_env.export_environment()
+            self.assertEqual([k for k in os.environ if k.upper() == "PATH"], ["PATH"])
+            self.assertEqual([k for k in os.environ if k.upper() == "PYTHONPATH"], ["PYTHONPATH"])
+            self.assertEqual(os.environ["PATH"], "variant_path")
+        finally:
+            os.environ["PATH"] = original_path
+            if original_pythonpath is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = original_pythonpath
+            shell_env.import_environment()
+
     def test_shell_should_always_have_an_initial_checkpoint(self) -> None:
         """A new instance of ShellEnvironment should always have an initial checkpoint."""
         shell_env = SE.ShellEnvironment()
