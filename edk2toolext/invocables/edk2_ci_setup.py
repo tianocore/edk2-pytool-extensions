@@ -24,6 +24,7 @@ from edk2toolext.environment import repo_resolver
 from edk2toolext.invocables.edk2_multipkg_aware_invocable import (
     Edk2MultiPkgAwareInvocable,
     MultiPkgAwareSettingsInterface,
+    positive_int,
 )
 
 
@@ -104,6 +105,14 @@ class Edk2CiBuildSetup(Edk2MultiPkgAwareInvocable):
             help="Whether to update git repos as needed in the git cloning process",
             default=False,
         )
+        parser.add_argument(
+            "--jobs",
+            dest="jobs",
+            type=positive_int,
+            default=None,
+            metavar="N",
+            help="Clone up to N submodules in parallel. By default, submodules are resolved one at a time.",
+        )
         super().AddCommandLineOptions(parser)
 
     def RetrieveCommandLineOptions(self, args: argparse.Namespace) -> None:
@@ -111,6 +120,7 @@ class Edk2CiBuildSetup(Edk2MultiPkgAwareInvocable):
         self.git_ignore = args.git_ignore
         self.git_force = args.git_force
         self.git_update = args.git_update
+        self.jobs = args.jobs
         self.omnicache_path = args.omnicache_path
         if (self.omnicache_path is not None) and (not os.path.exists(self.omnicache_path)):
             logging.warning(f"Omnicache path set to invalid path: {args.omnicache_path}")
@@ -150,6 +160,7 @@ class Edk2CiBuildSetup(Edk2MultiPkgAwareInvocable):
             force=self.git_force,
             update_ok=self.git_update,
             omnicache_dir=self.omnicache_path,
+            jobs=self.jobs,
         )
 
         logging.info(f"Repo resolver resolved {repos}")

@@ -13,8 +13,9 @@ import shutil
 import sys
 import unittest
 from importlib import reload
+from unittest.mock import patch
 
-from edk2toolext.environment import self_describing_environment, shell_environment, version_aggregator
+from edk2toolext.environment import repo_resolver, self_describing_environment, shell_environment, version_aggregator
 from edk2toolext.invocables.edk2_ci_setup import Edk2CiBuildSetup
 from uefi_tree import uefi_tree
 
@@ -74,3 +75,13 @@ class TestEdk2CiSetup(unittest.TestCase):
             builder.Invoke()
         except SystemExit as e:
             self.assertEqual(e.code, 0, "We should have a non zero error code")
+
+    def test_ci_setup_jobs(self) -> None:
+        """Test that --jobs is passed to the repo resolver."""
+        settings_file = os.path.join(self.minimalTree, "settings.py")
+        sys.argv = ["stuart_ci_setup", "-c", settings_file, "--jobs", "3"]
+        with patch.object(repo_resolver, "resolve_all", return_value=[]) as resolve_all:
+            with self.assertRaises(SystemExit) as e:
+                Edk2CiBuildSetup().Invoke()
+        self.assertEqual(e.exception.code, 0)
+        self.assertEqual(resolve_all.call_args.kwargs["jobs"], 3)

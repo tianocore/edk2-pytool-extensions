@@ -27,6 +27,21 @@ from typing import Iterable
 from edk2toolext.edk2_invocable import Edk2Invocable, Edk2InvocableSettingsInterface
 
 
+def positive_int(value: str) -> int:
+    """Converts a command line value to an integer greater than zero.
+
+    Raises:
+        (argparse.ArgumentTypeError): The value is not an integer greater than zero
+    """
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"'{value}' is not an integer greater than zero")
+    return number
+
+
 class MultiPkgAwareSettingsInterface(Edk2InvocableSettingsInterface):
     """Settings to support Multi-Pkg functionality.
 

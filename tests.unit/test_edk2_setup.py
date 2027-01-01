@@ -10,10 +10,12 @@
 import logging
 import pathlib
 import sys
+from typing import Optional
+from unittest.mock import patch
 
 import git
 import pytest
-from edk2toolext.environment import shell_environment
+from edk2toolext.environment import repo_resolver, shell_environment
 from edk2toolext.invocables import edk2_setup
 
 MIN_BUILD_FILE = r"""
@@ -386,3 +388,250 @@ def test_backslash_windows(tree: pathlib.Path) -> None:
     except SystemExit as e:
         assert e.code == 0
     assert len(list(mu_submodule.iterdir())) > 0  # The MU submodule should not exist
+
+
+@pytest.mark.parametrize(
+    ("args", "jobs", "expected_batches"),
+    [([], None, [["Common/A"], ["Common/B"]]), (["--jobs", "3"], 3, [["Common/A", "Common/B"]])],
+)
+def test_setup_jobs(tmp_path: pathlib.Path, args: list[str], jobs: Optional[int], expected_batches: list) -> None:
+    """Tests that submodules are resolved together only when --jobs is used."""
+    with git.Repo.init(tmp_path) as repo:
+        repo.index.commit("Initial commit")
+    required = "RequiredSubmodule('Common/A', True), RequiredSubmodule('Common/B', True)"
+    build_file = write_build_file(tmp_path, MIN_BUILD_FILE.replace("RequiredSubmodule('Common/MU', True)", required))
+    sys.argv = ["stuart_setup", "-c", str(build_file), *args]
+
+    with patch.object(edk2_setup, "submodule_resolve") as resolve, pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert e.value.code == 0
+    assert [[submodule.path for submodule in call.args[1]] for call in resolve.call_args_list] == expected_batches
+    assert all(call.kwargs["jobs"] == jobs for call in resolve.call_args_list)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "four"])
+def test_setup_invalid_jobs(tmp_path: pathlib.Path, capsys: pytest.CaptureFixture, value: str) -> None:
+    """Tests that a job count that Git cannot use is rejected."""
+    build_file = write_build_file(tmp_path, EMPTY_BUILD_FILE)
+    sys.argv = ["stuart_setup", "-c", str(build_file), f"--jobs={value}"]
+
+    with pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert e.value.code == 2
+    assert "is not an integer greater than zero" in capsys.readouterr().err
+
+
+def test_setup_checks_each_submodule_before_resolving_it(tmp_path: pathlib.Path) -> None:
+    """Tests that each submodule is resolved before the next one is examined when --jobs is not used."""
+    with git.Repo.init(tmp_path) as repo:
+        repo.index.commit("Initial commit")
+    required = "RequiredSubmodule('Common/A', True), RequiredSubmodule('Common/B', True)"
+    build_file = write_build_file(tmp_path, MIN_BUILD_FILE.replace("RequiredSubmodule('Common/MU', True)", required))
+    sys.argv = ["stuart_setup", "-c", str(build_file)]
+    events = []
+    repo_details = edk2_setup.repo_details
+
+    def details(path: str) -> dict:
+        events.append(("check", pathlib.Path(path).name))
+        return repo_details(path)
+
+    def resolve(_: str, submodule: object, **__: object) -> None:
+        submodules = submodule if isinstance(submodule, list) else [submodule]
+        events.extend(("resolve", pathlib.Path(entry.path).name) for entry in submodules)
+
+    with patch.object(edk2_setup, "repo_details", details), patch.object(edk2_setup, "submodule_resolve", resolve):
+        with pytest.raises(SystemExit) as e:
+            edk2_setup.main()
+
+    assert e.value.code == 0
+    assert events[1:] == [("check", "A"), ("resolve", "A"), ("check", "B"), ("resolve", "B")]
+
+
+def test_setup_workspace_is_not_a_repo(tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Tests that a workspace that is not a Git repository gives a clear error."""
+    build_file = write_build_file(tmp_path, MIN_BUILD_FILE)
+    sys.argv = ["stuart_setup", "-c", str(build_file)]
+
+    with pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert e.value.code != 0
+    assert any(record.getMessage().startswith("Invalid Git Repository at") for record in caplog.records)
+
+
+def create_incomplete_checkout(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, path: str) -> pathlib.Path:
+    """Creates a workspace where the submodule at path is cloned, but its files are not checked out."""
+    for i, (key, value) in enumerate([("protocol.file.allow", "always"), ("user.name", "t"), ("user.email", "t@t")]):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", value)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "3")
+    workspace = tmp_path / "workspace"
+    for repo_path, submodule, source in [
+        (tmp_path / "nested", None, None),
+        (tmp_path / "mu", "nested", tmp_path / "nested"),
+        (workspace, "Common/MU", tmp_path / "mu"),
+    ]:
+        with git.Repo.init(repo_path) as repo:
+            (repo_path / "file.txt").write_text("tracked")
+            repo.git.add("file.txt")
+            if submodule:
+                repo.git.submodule("add", source.as_posix(), submodule)
+            repo.git.commit("-m", "Initial commit")
+    with git.Repo(workspace) as repo:
+        repo.git.submodule("update", "--init", *(["--recursive"] if path.endswith("nested") else []))
+
+    # Reproduce the state that an interrupted clone leaves.
+    with git.Repo(workspace / path) as repo:
+        repo.git.rm("-r", "-f", ".")
+        pathlib.Path(repo.git_dir, "index").unlink()
+    return workspace
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("path", ["Common/MU", "Common/MU/nested"])
+def test_setup_incomplete_checkout(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, path: str, conflict: bool
+) -> None:
+    """Tests that missing files are restored, or reported if a local file blocks them, but not skipped."""
+    workspace = create_incomplete_checkout(tmp_path, monkeypatch, path)
+    build_file = write_build_file(workspace, MIN_BUILD_FILE)
+    tracked_file = workspace / path / "file.txt"
+    if conflict:
+        tracked_file.write_text("local data")
+
+    sys.argv = ["stuart_setup", "-c", str(build_file), "--jobs", "2"]
+    with pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert (e.value.code != 0) == conflict
+    assert tracked_file.read_text() == ("local data" if conflict else "tracked")
+
+
+def test_setup_force_overwrites_interrupted_nested_checkout(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tests that --force completes a nested checkout that was interrupted after Git wrote a file."""
+    workspace = create_incomplete_checkout(tmp_path, monkeypatch, "Common/MU/nested")
+    build_file = write_build_file(workspace, MIN_BUILD_FILE)
+    nested_file = workspace / "Common" / "MU" / "nested" / "file.txt"
+    nested_file.write_text("partial")
+
+    sys.argv = ["stuart_setup", "-c", str(build_file), "--force"]
+    with pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert e.value.code == 0
+    assert nested_file.read_text() == "tracked"
+
+
+@pytest.mark.parametrize("nested_is_at_corrected_commit", [False, True])
+def test_setup_corrected_nested_commit(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nested_is_at_corrected_commit: bool,
+) -> None:
+    """Tests that a nested commit that is not available does not block an update to a parent that corrects it."""
+    workspace = create_incomplete_checkout(tmp_path, monkeypatch, "Common/MU/nested")
+    submodule_path = workspace / "Common" / "MU"
+    unavailable = "1234567890" * 4
+    if not nested_is_at_corrected_commit:
+        with git.Repo(tmp_path / "nested") as repo:
+            (tmp_path / "nested" / "file.txt").write_text("corrected")
+            repo.git.commit("-a", "-m", "Add a commit that is not in the nested clone")
+    with git.Repo(tmp_path / "nested") as repo:
+        corrected = repo.head.commit.hexsha
+
+    with git.Repo(tmp_path / "mu") as repo:
+        repo.git.update_index("--cacheinfo", f"160000,{unavailable},nested")
+        repo.git.commit("-m", "Select a commit that is not available")
+        with git.Repo(submodule_path) as submodule:
+            submodule.git.fetch("--no-recurse-submodules", "origin")
+            submodule.git.checkout(repo.head.commit.hexsha)
+        repo.git.update_index("--cacheinfo", f"160000,{corrected},nested")
+        repo.git.commit("-m", "Correct the commit")
+        parent_commit = repo.head.commit.hexsha
+    with git.Repo(workspace) as repo:
+        repo.git.update_index("--cacheinfo", f"160000,{parent_commit},Common/MU")
+        repo.git.commit("-m", "Use the corrected submodule")
+
+    build_file = write_build_file(workspace, MIN_BUILD_FILE)
+    # Without --force, setup does not update a submodule that has changes, so it must report how to continue.
+    for args in [[], ["--force"]]:
+        sys.argv = ["stuart_setup", "-c", str(build_file), *args]
+        # Other tests reload the logging module, and then caplog does not receive records from this logger.
+        with patch.object(repo_resolver.logger, "error") as error, pytest.raises(SystemExit) as e:
+            edk2_setup.main()
+        assert (e.value.code == 0) == bool(args)
+        if not args:
+            assert any("run setup again with --force" in call.args[0] for call in error.call_args_list)
+
+    with git.Repo(submodule_path) as submodule:
+        assert submodule.head.commit.hexsha == parent_commit
+    assert (submodule_path / "nested" / "file.txt").read_text() == (
+        "tracked" if nested_is_at_corrected_commit else "corrected"
+    )
+    assert not edk2_setup.repo_details(submodule_path)["Dirty"]
+
+
+def test_setup_incomplete_checkout_uses_corrected_url(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests that files are restored from the URL in .gitmodules, if it changed after the failed setup."""
+    workspace = create_incomplete_checkout(tmp_path, monkeypatch, "Common/MU")
+    corrected = tmp_path / "corrected"
+    with git.Repo.clone_from((tmp_path / "mu").as_posix(), corrected) as repo:
+        (corrected / "file.txt").write_text("corrected")
+        repo.git.commit("-a", "-m", "Add a commit that is not at the first URL")
+        commit = repo.head.commit.hexsha
+    with git.Repo(workspace) as repo:
+        repo.git.config("-f", ".gitmodules", "submodule.Common/MU.url", corrected.as_posix())
+        repo.git.update_index("--cacheinfo", f"160000,{commit},Common/MU")
+    build_file = write_build_file(workspace, MIN_BUILD_FILE)
+
+    sys.argv = ["stuart_setup", "-c", str(build_file)]
+    with pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert e.value.code == 0
+    assert (workspace / "Common" / "MU" / "file.txt").read_text() == "corrected"
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("arguments", ["False", "True, '.pytool/CISettings.py'"])
+def test_setup_ignores_excluded_nested_submodule(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, arguments: str, conflict: bool
+) -> None:
+    """Tests that nested submodules are not changed, and cannot fail setup, if they are not selected."""
+    workspace = create_incomplete_checkout(tmp_path, monkeypatch, "Common/MU/nested")
+    build_file = write_build_file(workspace, MIN_BUILD_FILE.replace("'Common/MU', True", f"'Common/MU', {arguments}"))
+    nested_file = workspace / "Common" / "MU" / "nested" / "file.txt"
+    if conflict:
+        nested_file.write_text("local data")
+
+    sys.argv = ["stuart_setup", "-c", str(build_file)]
+    with pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert e.value.code == 0
+    assert nested_file.exists() == conflict
+    if conflict:
+        assert nested_file.read_text() == "local data"
+
+
+@pytest.mark.parametrize("args", [[], ["--jobs", "2"]])
+def test_setup_reports_unavailable_submodule(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, args: list[str]
+) -> None:
+    """Tests that setup fails with a clear error if a submodule cannot be cloned."""
+    workspace = tmp_path / "clone"
+    source = create_incomplete_checkout(tmp_path, monkeypatch, "Common/MU")
+    git.Repo.clone_from(source.as_posix(), workspace).close()
+    (tmp_path / "mu").rename(tmp_path / "hidden")
+    build_file = write_build_file(workspace, MIN_BUILD_FILE)
+
+    sys.argv = ["stuart_setup", "-c", str(build_file), *args]
+    with pytest.raises(SystemExit) as e:
+        edk2_setup.main()
+
+    assert e.value.code != 0
+    assert "Error when trying to resolve Common/MU" in [record.getMessage() for record in caplog.records]
