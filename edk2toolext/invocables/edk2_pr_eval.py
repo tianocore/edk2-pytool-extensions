@@ -391,7 +391,7 @@ class Edk2PrEval(Edk2MultiPkgAwareInvocable):
         modules = []
 
         for f in files:
-            if os.path.splitext(f) in [".txt", ".md"]:  # ignore markdown and txt files
+            if os.path.splitext(f)[1].lower() in [".txt", ".md"]:  # ignore markdown and txt files
                 continue
             try:
                 infs = self.edk2_path_obj.GetContainingModules(os.path.abspath(f))
