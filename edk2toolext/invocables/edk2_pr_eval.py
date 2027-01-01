@@ -566,7 +566,7 @@ class Edk2PrEval(Edk2MultiPkgAwareInvocable):
 
         with open(ci_file, "r") as f:
             data = yaml.safe_load(f)
-            dsc = data.get("PrEval", {"DscPath": None})["DscPath"]
+            dsc = (data.get("PrEval") or {}).get("DscPath")
             dsc = str(pkg_path / dsc) if dsc else None
             defines = data.get("Defines", {})
             return (dsc, defines)
